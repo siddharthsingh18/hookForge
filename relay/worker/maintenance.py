@@ -55,9 +55,19 @@ class MaintenanceWorker(Worker):
             await self._run(
                 "api_key_last_used", api_keys.flush_last_used_at(self._sessions, self._redis)
             )
-        await self._run("retention", self._retention(now))
+        steps: list[tuple[str, Callable[[], Awaitable[object]]]] = [
+            ("retention", lambda: self._retention(now)),
+            ("retention_refresh_tokens", lambda: self._retention_refresh_tokens(now)),
+            ("retention_invitations", lambda: self._retention_invitations(now)),
+            ("retention_audit_logs", lambda: self._retention_audit_logs(now)),
+        ]
         if self._settings.demo_mode:
-            await self._run("demo", self._demo(now))
+            steps.append(("demo", lambda: self._demo(now)))
+
+        for step, factory in steps:
+            if self.stopping:
+                break
+            await self._run(step, factory())
         return False  # always wait for the next interval
 
     async def _run(self, step: str, work: Awaitable[object]) -> None:
@@ -71,6 +81,31 @@ class MaintenanceWorker(Worker):
             self._sessions,
             cutoff=now - timedelta(days=self._settings.retention_days),
             batch_size=self._settings.retention_batch_size,
+            should_stop=lambda: self.stopping,
+        )
+
+    async def _retention_refresh_tokens(self, now: datetime) -> None:
+        await retention.purge_expired_refresh_tokens(
+            self._sessions,
+            cutoff=now - timedelta(days=self._settings.refresh_token_retention_days),
+            batch_size=self._settings.retention_batch_size,
+            should_stop=lambda: self.stopping,
+        )
+
+    async def _retention_invitations(self, now: datetime) -> None:
+        await retention.purge_old_invitations(
+            self._sessions,
+            cutoff=now - timedelta(days=self._settings.invitation_retention_days),
+            batch_size=self._settings.retention_batch_size,
+            should_stop=lambda: self.stopping,
+        )
+
+    async def _retention_audit_logs(self, now: datetime) -> None:
+        await retention.purge_old_audit_logs(
+            self._sessions,
+            cutoff=now - timedelta(days=self._settings.audit_log_retention_days),
+            batch_size=self._settings.retention_batch_size,
+            should_stop=lambda: self.stopping,
         )
 
     async def _demo(self, now: datetime) -> None:
