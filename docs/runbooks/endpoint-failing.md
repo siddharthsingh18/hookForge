@@ -1,6 +1,6 @@
 # Runbook: an endpoint has been failing for 15 minutes
 
-**Alert:** `RelayEndpointFailing` (notify, not a page)
+**Alerts:** `RelayEndpointFailing` (notify), `RelayEndpointsAutoDisabledSpike` (notify)
 
 ## What it means
 
@@ -66,3 +66,7 @@ Deliveries that ran out of attempts *before* the breaker opened are in the dead-
 ## If the endpoint is abandoned
 
 If the customer does not respond and the endpoint has been failing for days, pause it. Its deliveries are kept, and the alert stops counting it.
+
+## Auto-disabled endpoints (`RelayEndpointsAutoDisabledSpike`)
+
+Relay automatically disables endpoints on HTTP `410 Gone` (`http_410_gone`) or sustained prolonged delivery failures (`prolonged_failure`), incrementing `relay_endpoints_auto_disabled_total{reason=...}`. A spike across multiple endpoints points to shared egress blocking, DNS failures, or a bad upstream rollout. Inspect `endpoints.disabled_reason` and `disabled_at`, resolve any egress issue, and customers (or admins) can restore delivery via `POST /v1/endpoints/{id}/enable` or **Re-enable** in the dashboard.

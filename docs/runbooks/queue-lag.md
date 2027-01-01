@@ -1,6 +1,6 @@
 # Runbook: webhook deliveries are running late
 
-**Alerts:** `RelayQueueLagging` (page), `RelayTargetDown` (page)
+**Alerts:** `RelayQueueLagging` (page), `RelayTargetDown` (page), `RelayCollectorDown` (page), `RelayCollectorScrapeErrors` (notify)
 
 ## What it means
 
@@ -105,3 +105,15 @@ Their circuit breakers will open after 5 consecutive failures and take the press
 - The **Oldest overdue delivery** panel returns to near zero and the alert resolves by itself.
 - Note what the cause was and how long deliveries were delayed.
 - If the cause was C, raise the default number of workers.
+
+## Collector health (`RelayCollectorDown`, `RelayCollectorScrapeErrors`)
+
+If the **Collector health** panel drops to `Down` (`relay_collector_up == 0`) or **Collector scrape errors** rises:
+
+```bash
+docker compose ps collector
+docker compose logs --tail 100 collector
+curl -s http://localhost:9101/readyz
+```
+
+The collector queries PostgreSQL every `RELAY_COLLECTOR_CACHE_SECONDS` to compute cluster-wide queue gauges (`relay_queue_depth`, `relay_oldest_pending_age_seconds`, `relay_breaker_open_endpoints`). A failure means the collector process lost PostgreSQL connectivity or hit statement timeouts while reading `deliveries` / `endpoints`; worker delivery continues uninterrupted, but queue alerts stay stale until `collector` recovers.

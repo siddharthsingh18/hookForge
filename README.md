@@ -330,9 +330,9 @@ npm run e2e
 
 ## Observability
 
-- **Metrics:** API workers (`python -m relay.api`) expose process HTTP/ingest metrics via `PROMETHEUS_MULTIPROC_DIR`, workers (`python -m relay.worker`) serve delivery counters/histograms on port 9100, and one dedicated queue collector (`python -m relay.collector`) serves cluster-wide queue depth, lag, and open-breaker gauges on port 9101. In production, `/docs` and `/openapi.json` are disabled by default and `/metrics` requires bearer auth or `RELAY_METRICS_ALLOW_CIDRS`.
+- **Metrics:** API workers (`python -m relay.api`) expose process HTTP/ingest metrics via `PROMETHEUS_MULTIPROC_DIR`, workers (`python -m relay.worker`) serve delivery counters/histograms on port 9100, and one dedicated queue collector (`python -m relay.collector`) serves cluster-wide queue depth, lag, and open-breaker gauges on port 9101. In production (`RELAY_ENVIRONMENT=production`), `/docs`, `/openapi.json`, and unconfigured `/metrics` fail closed (`404`) across all three servers; configure `RELAY_METRICS_AUTH_TOKEN` (Bearer auth, >=16 chars), `RELAY_METRICS_ALLOW_CIDRS` (network allowlist, no `/0`), or both for defense in depth (see [deployment-and-migrations.md](docs/runbooks/deployment-and-migrations.md)).
 - **Traces:** one trace per webhook, from the API request through the SQL statements and the worker to the outbound HTTP call, even when the delivery happens hours later. The trace context is stored on the event row and picked up again by the worker. Every log line carries its `trace_id`. Off unless `RELAY_OTLP_ENDPOINT` is set.
-- **Dashboard:** queue lag, queue depth, delivery success rate and duration, ingest rate and API latency.
+- **Dashboard:** queue lag, queue depth, delivery success rate and duration, ingest rate and API latency, plus dedicated collector health (`relay_collector_up`), collector scrape errors, and auto-disabled endpoint tracking.
 - **Alerts** ([rules](infra/observability/prometheus/alerts.yml), with [unit tests](infra/observability/prometheus/alerts.test.yml) that run in CI):
 
 | Alert | Fires when | Runbook |
@@ -341,6 +341,7 @@ npm run e2e
 | `RelayEndpointFailing` | an endpoint's circuit breaker has been open for 15 minutes | [endpoint-failing.md](docs/runbooks/endpoint-failing.md) |
 | `RelayTargetDown` | Prometheus cannot reach an API, worker, or collector target for 2 minutes | [queue-lag.md](docs/runbooks/queue-lag.md) |
 | `RelayCollectorDown` | Queue metrics collector fails snapshot queries (`relay_collector_up == 0`) for 2 minutes | [queue-lag.md](docs/runbooks/queue-lag.md) |
+| `RelayCollectorScrapeErrors` | Collector records failed snapshot refreshes over 10 minutes | [queue-lag.md](docs/runbooks/queue-lag.md) |
 | `RelayEndpointsAutoDisabledSpike` | 5 or more endpoints auto-disable within 15 minutes | [endpoint-failing.md](docs/runbooks/endpoint-failing.md) |
 | `RelayLeaseRecoverySpike` | Expired worker leases are recovered frequently over 5 minutes | [queue-lag.md](docs/runbooks/queue-lag.md) |
 
@@ -355,7 +356,7 @@ After hardening (PostgreSQL 16 + Redis 7 via [tests/load/benchmark.py](tests/loa
 - **Key Ring Encryption at Rest.** Endpoint secrets and TOTP seeds support versioned AES-256-GCM key rings (`v2:<key_id>:...`) alongside backwards-compatible `v1:` decryption and resumable `python -m relay.services.reencrypt` rotation. ([crypto.py](relay/core/crypto.py), [reencrypt.py](relay/services/reencrypt.py))
 - **Auth, MFA & Scoped API Keys.** Immediate JWT access revocation (`jti`/family/`token_version`), email verification, password reset, RFC 6238 TOTP MFA + recovery codes, API-key expiry/scopes/rate-limits/CIDR allowlists, CIDR-scoped proxy header trust, and strict CORS `allowed_origins`. ([auth.py](relay/services/auth.py), [totp.py](relay/core/totp.py), [middleware.py](relay/core/middleware.py))
 - **Tenancy, Audit & Secret Scanning.** Strict org isolation, role checks, paginated/exportable `GET /v1/audit-logs`, soft-deleted endpoint history retention, and gitleaks scanning over Git history in CI.
-- **Deployments & Rollback.** Advisory-locked migrations (`python -m relay.db.migrate`) and split API/worker/collector deployment procedures live in [deployment-and-migrations.md](docs/runbooks/deployment-and-migrations.md).
+- **Deployments, Edge Headers & Email.** Advisory-locked migrations (`python -m relay.db.migrate`), split API/worker/collector deployment, metrics hardening, and CSP/HSTS/nosniff headers live in [deployment-and-migrations.md](docs/runbooks/deployment-and-migrations.md); SMTP, SPF, DKIM, and DMARC setup are documented in [email-and-deliverability.md](docs/runbooks/email-and-deliverability.md).
 
 ## Project layout
 
