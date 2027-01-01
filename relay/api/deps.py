@@ -165,10 +165,13 @@ async def resolve_membership(
 async def org_context(
     user: CurrentUser,
     session: SessionDep,
+    settings: SettingsDep,
     x_org_id: Annotated[uuid.UUID | None, Header()] = None,
 ) -> OrgContext:
     """Pick the organisation for this request: the ``X-Org-ID`` header if given,
     otherwise the user's first organisation."""
+    if settings.require_verified_email and user.email_verified_at is None:
+        raise AppError(403, "email_not_verified", "Verify your email address before continuing.")
     membership = await resolve_membership(session, user, x_org_id)
     return OrgContext(user, membership.org_id, Role(membership.role))
 

@@ -111,6 +111,48 @@ _PURGE_AUDIT_LOGS = text(
     """
 )
 
+_PURGE_REVOKED_ACCESS_TOKENS = text(
+    """
+    DELETE FROM revoked_access_tokens
+    WHERE jti IN (
+        SELECT jti
+        FROM revoked_access_tokens
+        WHERE expires_at < :cutoff
+        ORDER BY expires_at
+        LIMIT :batch_size
+        FOR UPDATE SKIP LOCKED
+    )
+    """
+)
+
+_PURGE_VERIFICATION_TOKENS = text(
+    """
+    DELETE FROM email_verification_tokens
+    WHERE id IN (
+        SELECT id
+        FROM email_verification_tokens
+        WHERE expires_at < :cutoff OR (used_at IS NOT NULL AND used_at < :cutoff)
+        ORDER BY expires_at
+        LIMIT :batch_size
+        FOR UPDATE SKIP LOCKED
+    )
+    """
+)
+
+_PURGE_PASSWORD_RESET_TOKENS = text(
+    """
+    DELETE FROM password_reset_tokens
+    WHERE id IN (
+        SELECT id
+        FROM password_reset_tokens
+        WHERE expires_at < :cutoff OR (used_at IS NOT NULL AND used_at < :cutoff)
+        ORDER BY expires_at
+        LIMIT :batch_size
+        FOR UPDATE SKIP LOCKED
+    )
+    """
+)
+
 
 async def _run_purge_batch(
     session: AsyncSession, statement: TextClause, *, cutoff: datetime, batch_size: int
@@ -239,3 +281,37 @@ async def purge_old_audit_logs(
         log_event="retention.audit_logs_deleted",
         should_stop=should_stop,
     )
+
+
+async def purge_expired_auth_tokens(
+    sessions: async_sessionmaker[AsyncSession],
+    *,
+    now: datetime,
+    batch_size: int,
+    max_batches: int = 1000,
+    should_stop: Callable[[], bool] | None = None,
+) -> int:
+    """Delete expired revoked-JWT entries, email verification tokens, and reset tokens."""
+    deleted = 0
+    for statement, log_event in (
+        (_PURGE_REVOKED_ACCESS_TOKENS, "retention.revoked_access_tokens_deleted"),
+        (_PURGE_VERIFICATION_TOKENS, "retention.email_verification_tokens_deleted"),
+        (_PURGE_PASSWORD_RESET_TOKENS, "retention.password_reset_tokens_deleted"),
+    ):
+        if should_stop is not None and should_stop():
+            break
+        subtotal = 0
+        for _ in range(max_batches):
+            if should_stop is not None and should_stop():
+                break
+            async with sessions() as session:
+                removed = await _run_purge_batch(
+                    session, statement, cutoff=now, batch_size=batch_size
+                )
+            subtotal += removed
+            if removed < batch_size:
+                break
+        if subtotal:
+            log.info(log_event, count=subtotal)
+            deleted += subtotal
+    return deleted

@@ -6,9 +6,10 @@ can never read them. The refresh cookie is only sent to ``/v1/auth``.
 
 import hashlib
 import uuid
+from datetime import timedelta
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, Request, Response
+from fastapi import APIRouter, BackgroundTasks, Depends, Request, Response
 from pydantic import BaseModel, EmailStr, Field, StringConstraints, model_validator
 from pydantic_core import PydanticCustomError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -17,6 +18,7 @@ from relay.api.deps import (
     ACCESS_COOKIE,
     REFRESH_COOKIE,
     CurrentUser,
+    EmailSenderDep,
     RedisDep,
     SessionDep,
     SettingsDep,
@@ -67,9 +69,33 @@ class LoginRequest(BaseModel):
     password: str = Field(min_length=1, max_length=128)
 
 
+class VerifyEmailRequest(BaseModel):
+    token: Annotated[str, StringConstraints(min_length=1, max_length=500)]
+
+
+class PasswordResetRequest(BaseModel):
+    email: EmailStr
+
+
+class PasswordResetConfirmRequest(BaseModel):
+    token: Annotated[str, StringConstraints(min_length=1, max_length=500)]
+    new_password: Password
+
+
+class ChangePasswordRequest(BaseModel):
+    current_password: str = Field(min_length=1, max_length=128)
+    new_password: Password
+
+
+class StatusOut(BaseModel):
+    status: str
+
+
 class UserOut(BaseModel):
     id: uuid.UUID
     email: str
+    email_verified: bool = False
+    mfa_enabled: bool = False
 
 
 class OrganizationOut(BaseModel):
@@ -120,7 +146,12 @@ def _clear_session_cookies(response: Response, settings: Settings) -> None:
 async def _session_out(session: AsyncSession, user: User) -> SessionOut:
     memberships = await auth_service.list_memberships(session, user.id)
     return SessionOut(
-        user=UserOut(id=user.id, email=user.email),
+        user=UserOut(
+            id=user.id,
+            email=user.email,
+            email_verified=user.email_verified_at is not None,
+            mfa_enabled=user.mfa_enabled,
+        ),
         organizations=[
             OrganizationOut(id=organization.id, name=organization.name, role=role)
             for organization, role in memberships
@@ -131,11 +162,13 @@ async def _session_out(session: AsyncSession, user: User) -> SessionOut:
 @router.post("/register", status_code=201)
 async def register(
     body: RegisterRequest,
+    background_tasks: BackgroundTasks,
     request: Request,
     response: Response,
     session: SessionDep,
     settings: SettingsDep,
     redis: RedisDep,
+    email_sender: EmailSenderDep,
 ) -> SessionOut:
     """Create an account and its first organisation, and log in."""
     await throttle(
@@ -144,13 +177,14 @@ async def register(
         limit=settings.registrations_per_hour,
         window_seconds=3600,
     )
+    now = utc_now()
     if body.invitation_token is not None:
         user = await member_service.register_with_invitation(
             session,
             token=body.invitation_token,
             email=body.email,
             password=body.password,
-            now=utc_now(),
+            now=now,
         )
     else:
         assert body.organization_name is not None  # noqa: S101 - guaranteed by the model
@@ -160,7 +194,20 @@ async def register(
             password=body.password,
             organization_name=body.organization_name,
         )
-    tokens = await auth_service.start_session(session, user, settings, now=utc_now())
+    verification_token = await auth_service.issue_email_verification(
+        session,
+        user=user,
+        now=now,
+        ttl=timedelta(hours=settings.email_verification_ttl_hours),
+    )
+    background_tasks.add_task(
+        auth_service.dispatch_email_best_effort,
+        email_sender,
+        auth_service.build_verification_email(
+            to=user.email, token=verification_token, settings=settings
+        ),
+    )
+    tokens = await auth_service.start_session(session, user, settings, now=now)
     _set_session_cookies(response, tokens, settings)
     return await _session_out(session, user)
 
@@ -243,3 +290,105 @@ async def logout_all(
 async def me(user: CurrentUser, session: SessionDep) -> SessionOut:
     """Who am I, and which organisations can I act in?"""
     return await _session_out(session, user)
+
+
+@router.post("/verify-email", status_code=204)
+async def verify_email(body: VerifyEmailRequest, session: SessionDep) -> None:
+    """Confirm ownership of the account's email address with a single-use token."""
+    await auth_service.verify_email(session, body.token, now=utc_now())
+
+
+@router.post("/verify-email/resend", status_code=202)
+async def resend_verification_email(
+    user: CurrentUser,
+    background_tasks: BackgroundTasks,
+    session: SessionDep,
+    redis: RedisDep,
+    settings: SettingsDep,
+    email_sender: EmailSenderDep,
+) -> StatusOut:
+    if user.email_verified_at is not None:
+        return StatusOut(status="already_verified")
+    await throttle(redis, f"verify_resend:{user.id}", limit=3, window_seconds=900)
+    token = await auth_service.issue_email_verification(
+        session,
+        user=user,
+        now=utc_now(),
+        ttl=timedelta(hours=settings.email_verification_ttl_hours),
+    )
+    background_tasks.add_task(
+        auth_service.dispatch_email_best_effort,
+        email_sender,
+        auth_service.build_verification_email(to=user.email, token=token, settings=settings),
+    )
+    return StatusOut(status="sent")
+
+
+@router.post("/password-reset/request", status_code=202)
+async def request_password_reset(
+    body: PasswordResetRequest,
+    background_tasks: BackgroundTasks,
+    request: Request,
+    session: SessionDep,
+    redis: RedisDep,
+    settings: SettingsDep,
+    email_sender: EmailSenderDep,
+) -> StatusOut:
+    """Send a password-reset link if an account exists for ``email``."""
+    email_digest = hashlib.sha256(auth_service.normalize_email(body.email).encode()).hexdigest()
+    await throttle(
+        redis,
+        f"pwreset:{_client_ip(request)}:{email_digest[:16]}",
+        limit=5,
+        window_seconds=900,
+    )
+    issued = await auth_service.request_password_reset(
+        session,
+        email=body.email,
+        now=utc_now(),
+        ttl=timedelta(minutes=settings.password_reset_ttl_minutes),
+    )
+    if issued is not None:
+        user, token = issued
+        background_tasks.add_task(
+            auth_service.dispatch_email_best_effort,
+            email_sender,
+            auth_service.build_password_reset_email(to=user.email, token=token, settings=settings),
+        )
+    return StatusOut(status="accepted")
+
+
+@router.post("/password-reset/confirm", status_code=204)
+async def confirm_password_reset(
+    body: PasswordResetConfirmRequest,
+    response: Response,
+    session: SessionDep,
+    settings: SettingsDep,
+) -> None:
+    """Consume a reset token, update the password, and revoke all existing sessions."""
+    await auth_service.reset_password(
+        session, token=body.token, new_password=body.new_password, now=utc_now()
+    )
+    _clear_session_cookies(response, settings)
+
+
+@router.post("/change-password")
+async def change_password(
+    body: ChangePasswordRequest,
+    user: CurrentUser,
+    response: Response,
+    session: SessionDep,
+    settings: SettingsDep,
+) -> SessionOut:
+    """Verify the current password, rotate credentials, and replace the active session."""
+    now = utc_now()
+    updated = await auth_service.change_password(
+        session,
+        user=user,
+        current_password=body.current_password,
+        new_password=body.new_password,
+        now=now,
+    )
+    tokens = await auth_service.start_session(session, updated, settings, now=now)
+    _set_session_cookies(response, tokens, settings)
+    return await _session_out(session, updated)

@@ -11,23 +11,33 @@ so every token in that family is revoked and the user must log in again.
 """
 
 import asyncio
+import secrets
 import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
 from redis.asyncio import Redis
 from redis.exceptions import RedisError
-from sqlalchemy import select, update
+from sqlalchemy import delete, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from relay.core import security
 from relay.core.config import Settings
+from relay.core.email import EmailMessage, EmailSender
 from relay.core.errors import AppError
 from relay.core.logging import get_logger
 from relay.core.security import AccessClaims
-from relay.db.models import Membership, Organization, RefreshToken, RevokedAccessToken, User
+from relay.db.models import (
+    EmailVerificationToken,
+    Membership,
+    Organization,
+    PasswordResetToken,
+    RefreshToken,
+    RevokedAccessToken,
+    User,
+)
 from relay.domain.enums import Role
 from relay.services import audit
 
@@ -386,3 +396,193 @@ async def list_memberships(
         .order_by(Membership.created_at, Organization.id)
     )
     return [(organization, Role(role)) for organization, role in rows]
+
+
+def build_verification_email(*, to: str, token: str, settings: Settings) -> EmailMessage:
+    base = settings.frontend_base_url.rstrip("/")
+    url = f"{base}/verify-email?token={token}"
+    return EmailMessage(
+        to=to,
+        subject="Verify your Relay email address",
+        text_body=(
+            "Welcome to Relay.\n\n"
+            f"Verify your email address by visiting:\n{url}\n\n"
+            f"This link expires in {settings.email_verification_ttl_hours} hours."
+        ),
+        tag="auth.verify_email",
+    )
+
+
+def build_password_reset_email(*, to: str, token: str, settings: Settings) -> EmailMessage:
+    base = settings.frontend_base_url.rstrip("/")
+    url = f"{base}/reset-password?token={token}"
+    return EmailMessage(
+        to=to,
+        subject="Reset your Relay password",
+        text_body=(
+            "We received a request to reset your Relay password.\n\n"
+            f"Choose a new password by visiting:\n{url}\n\n"
+            f"This link expires in {settings.password_reset_ttl_minutes} minutes. "
+            "If you did not request this, you can safely ignore this email."
+        ),
+        tag="auth.password_reset",
+    )
+
+
+async def dispatch_email_best_effort(sender: EmailSender, message: EmailMessage) -> None:
+    try:
+        await sender.send(message)
+    except Exception as exc:
+        log.warning(
+            "auth.email_delivery_failed",
+            tag=message.tag,
+            error=type(exc).__name__,
+        )
+
+
+async def issue_email_verification(
+    session: AsyncSession, *, user: User, now: datetime, ttl: timedelta
+) -> str:
+    await session.execute(
+        delete(EmailVerificationToken).where(
+            EmailVerificationToken.user_id == user.id,
+            EmailVerificationToken.used_at.is_(None),
+        )
+    )
+    token = secrets.token_urlsafe(32)
+    session.add(
+        EmailVerificationToken(
+            user_id=user.id,
+            email=user.email,
+            token_hash=security.hash_token(token),
+            expires_at=now + ttl,
+        )
+    )
+    await session.commit()
+    return token
+
+
+async def verify_email(session: AsyncSession, token: str, *, now: datetime) -> User:
+    token_hash = security.hash_token(token)
+    claimed = (
+        await session.execute(
+            update(EmailVerificationToken)
+            .where(
+                EmailVerificationToken.token_hash == token_hash,
+                EmailVerificationToken.used_at.is_(None),
+                EmailVerificationToken.expires_at > now,
+            )
+            .values(used_at=now)
+            .returning(EmailVerificationToken.user_id, EmailVerificationToken.email)
+        )
+    ).first()
+    if claimed is None:
+        raise AppError(
+            404,
+            "invalid_verification_token",
+            "This verification link is invalid or has expired.",
+        )
+
+    user = await session.get(User, claimed.user_id)
+    if user is None or user.email != claimed.email:
+        raise AppError(
+            404,
+            "invalid_verification_token",
+            "This verification link is invalid or has expired.",
+        )
+    if user.email_verified_at is None:
+        user.email_verified_at = now
+    await session.commit()
+    log.info("auth.email_verified", user_id=str(user.id))
+    return user
+
+
+async def request_password_reset(
+    session: AsyncSession, *, email: str, now: datetime, ttl: timedelta
+) -> tuple[User, str] | None:
+    user = await session.scalar(select(User).where(User.email == normalize_email(email)))
+    if user is None:
+        return None
+    await session.execute(
+        delete(PasswordResetToken).where(
+            PasswordResetToken.user_id == user.id,
+            PasswordResetToken.used_at.is_(None),
+        )
+    )
+    token = secrets.token_urlsafe(32)
+    session.add(
+        PasswordResetToken(
+            user_id=user.id,
+            token_hash=security.hash_token(token),
+            expires_at=now + ttl,
+        )
+    )
+    await session.commit()
+    return user, token
+
+
+async def reset_password(
+    session: AsyncSession, *, token: str, new_password: str, now: datetime
+) -> User:
+    token_hash = security.hash_token(token)
+    claimed = (
+        await session.execute(
+            update(PasswordResetToken)
+            .where(
+                PasswordResetToken.token_hash == token_hash,
+                PasswordResetToken.used_at.is_(None),
+                PasswordResetToken.expires_at > now,
+            )
+            .values(used_at=now)
+            .returning(PasswordResetToken.user_id)
+        )
+    ).first()
+    if claimed is None:
+        raise AppError(
+            404,
+            "invalid_reset_token",
+            "This password reset link is invalid or has expired.",
+        )
+
+    user = await session.get(User, claimed.user_id)
+    if user is None:
+        raise AppError(
+            404,
+            "invalid_reset_token",
+            "This password reset link is invalid or has expired.",
+        )
+
+    password_hash = await asyncio.to_thread(security.hash_password, new_password)
+    user.password_hash = password_hash
+    user.token_version += 1
+    await session.execute(
+        update(RefreshToken)
+        .where(RefreshToken.user_id == user.id, RefreshToken.revoked_at.is_(None))
+        .values(revoked_at=now)
+    )
+    await session.commit()
+    log.info("auth.password_reset", user_id=str(user.id))
+    return user
+
+
+async def change_password(
+    session: AsyncSession,
+    *,
+    user: User,
+    current_password: str,
+    new_password: str,
+    now: datetime,
+) -> User:
+    ok = await asyncio.to_thread(security.verify_password, user.password_hash, current_password)
+    if not ok:
+        raise _invalid_credentials()
+    user.password_hash = await asyncio.to_thread(security.hash_password, new_password)
+    user.token_version += 1
+    await session.execute(
+        update(RefreshToken)
+        .where(RefreshToken.user_id == user.id, RefreshToken.revoked_at.is_(None))
+        .values(revoked_at=now)
+    )
+    await session.commit()
+    await session.refresh(user)
+    return user

@@ -60,6 +60,7 @@ class MaintenanceWorker(Worker):
             ("retention_refresh_tokens", lambda: self._retention_refresh_tokens(now)),
             ("retention_invitations", lambda: self._retention_invitations(now)),
             ("retention_audit_logs", lambda: self._retention_audit_logs(now)),
+            ("retention_auth_tokens", lambda: self._retention_auth_tokens(now)),
         ]
         if self._settings.demo_mode:
             steps.append(("demo", lambda: self._demo(now)))
@@ -104,6 +105,14 @@ class MaintenanceWorker(Worker):
         await retention.purge_old_audit_logs(
             self._sessions,
             cutoff=now - timedelta(days=self._settings.audit_log_retention_days),
+            batch_size=self._settings.retention_batch_size,
+            should_stop=lambda: self.stopping,
+        )
+
+    async def _retention_auth_tokens(self, now: datetime) -> None:
+        await retention.purge_expired_auth_tokens(
+            self._sessions,
+            now=now - timedelta(hours=1),
             batch_size=self._settings.retention_batch_size,
             should_stop=lambda: self.stopping,
         )
