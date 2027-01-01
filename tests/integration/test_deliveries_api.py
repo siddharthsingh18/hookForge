@@ -139,7 +139,8 @@ async def test_invalid_filters_are_rejected(client: AsyncClient, params: dict[st
 async def test_detail_includes_the_payload_and_the_attempt_log(
     client: AsyncClient, session: AsyncSession
 ) -> None:
-    await register(client)
+    body = await register(client)
+    org_id = uuid.UUID(body["organizations"][0]["id"])
     key = await create_api_key(client)
     await create_endpoint(client)
     await emit(client, key)
@@ -147,6 +148,7 @@ async def test_detail_includes_the_payload_and_the_attempt_log(
     session.add_all(
         [
             Attempt(
+                org_id=org_id,
                 delivery_id=delivery_id,
                 attempt_number=1,
                 duration_ms=120,
@@ -157,6 +159,7 @@ async def test_detail_includes_the_payload_and_the_attempt_log(
                 response_headers={"content-type": "text/plain"},
             ),
             Attempt(
+                org_id=org_id,
                 delivery_id=delivery_id,
                 attempt_number=2,
                 duration_ms=35,

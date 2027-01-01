@@ -367,6 +367,7 @@ class DeliveryProcessor:
             now = self._clock()
             session.add(
                 Attempt(
+                    org_id=job.org_id,
                     delivery_id=delivery.id,
                     attempt_number=job.attempt_number,
                     started_at=started_at,

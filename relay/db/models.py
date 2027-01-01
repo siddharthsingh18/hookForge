@@ -132,6 +132,7 @@ class Invitation(Base):
     __table_args__ = (
         CheckConstraint(_one_of("role", Role), name="role_valid"),
         CheckConstraint("email = lower(email)", name="email_lowercase"),
+        Index("ix_invitations_expires_at", "expires_at"),
     )
 
 
@@ -169,6 +170,8 @@ class RefreshToken(Base):
     used_at: Mapped[datetime | None]
     revoked_at: Mapped[datetime | None]
     created_at: Mapped[CreatedAt]
+
+    __table_args__ = (Index("ix_refresh_tokens_expires_at", "expires_at"),)
 
 
 # ------------------------------------------------------------------- endpoints
@@ -297,6 +300,13 @@ class Delivery(Base):
         ),
         # Delivery explorer: newest first, per organisation and per endpoint.
         Index("ix_deliveries_org_id_created_at", "org_id", text("created_at DESC")),
+        Index(
+            "ix_deliveries_org_id_status_created_at",
+            "org_id",
+            "status",
+            text("created_at DESC"),
+            text("id DESC"),
+        ),
         Index("ix_deliveries_endpoint_id_created_at", "endpoint_id", text("created_at DESC")),
     )
 
@@ -307,6 +317,7 @@ class Attempt(Base):
     __tablename__ = "attempts"
 
     id: Mapped[UuidPk]
+    org_id: Mapped[uuid.UUID] = mapped_column(_fk("organizations.id"))
     delivery_id: Mapped[uuid.UUID] = mapped_column(_fk("deliveries.id"))
     attempt_number: Mapped[int]
     started_at: Mapped[datetime] = mapped_column(server_default=func.now())
@@ -326,6 +337,7 @@ class Attempt(Base):
         CheckConstraint("attempt_number >= 1", name="attempt_number_positive"),
         CheckConstraint("duration_ms >= 0", name="duration_non_negative"),
         Index("ix_attempts_delivery_id_started_at", "delivery_id", "started_at"),
+        Index("ix_attempts_org_id_started_at", "org_id", text("started_at DESC")),
     )
 
 
@@ -388,4 +400,7 @@ class AuditLog(Base):
     at: Mapped[datetime] = mapped_column(server_default=func.now())
     details: Mapped[dict[str, Any]] = mapped_column(server_default="{}")
 
-    __table_args__ = (Index("ix_audit_log_org_id_at", "org_id", text("at DESC")),)
+    __table_args__ = (
+        Index("ix_audit_log_org_id_at", "org_id", text("at DESC")),
+        Index("ix_audit_log_at", "at"),
+    )

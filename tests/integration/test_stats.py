@@ -40,6 +40,7 @@ async def seed_activity(session: AsyncSession, org_id: str) -> tuple[str, str]:
         await session.flush()
         session.add(
             Attempt(
+                org_id=uuid.UUID(org_id),
                 delivery_id=delivery.id,
                 attempt_number=1,
                 started_at=at,

@@ -222,11 +222,25 @@ async def test_unknown_error_kind_is_rejected_but_null_is_fine(session: AsyncSes
     delivery = await make_delivery(
         session, org, await make_event(session, org), await make_endpoint(session, org)
     )
-    session.add(Attempt(delivery_id=delivery.id, attempt_number=1, duration_ms=12, status_code=200))
+    session.add(
+        Attempt(
+            org_id=org.id,
+            delivery_id=delivery.id,
+            attempt_number=1,
+            duration_ms=12,
+            status_code=200,
+        )
+    )
     await session.flush()  # a successful attempt has no error_kind
 
     session.add(
-        Attempt(delivery_id=delivery.id, attempt_number=2, duration_ms=12, error_kind="gremlins")
+        Attempt(
+            org_id=org.id,
+            delivery_id=delivery.id,
+            attempt_number=2,
+            duration_ms=12,
+            error_kind="gremlins",
+        )
     )
     with pytest.raises(IntegrityError) as error:
         await session.flush()
@@ -269,7 +283,11 @@ async def test_deleting_an_event_removes_its_deliveries_and_attempts(
     org = await make_org(session)
     event = await make_event(session, org)
     delivery = await make_delivery(session, org, event, await make_endpoint(session, org))
-    session.add(Attempt(delivery_id=delivery.id, attempt_number=1, duration_ms=5, status_code=500))
+    session.add(
+        Attempt(
+            org_id=org.id, delivery_id=delivery.id, attempt_number=1, duration_ms=5, status_code=500
+        )
+    )
     await session.flush()
 
     await session.execute(text("DELETE FROM events WHERE id = :id"), {"id": event.id})

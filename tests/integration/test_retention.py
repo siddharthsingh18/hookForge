@@ -70,6 +70,7 @@ async def make_event(
         await session.flush()
         session.add(
             Attempt(
+                org_id=endpoint.org_id,
                 delivery_id=delivery.id,
                 attempt_number=1,
                 started_at=created_at,
