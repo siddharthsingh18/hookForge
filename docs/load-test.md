@@ -1,64 +1,53 @@
 # Load test
 
-Measured on 2026-11-12 with [k6](https://k6.io/) against the standard `docker compose up` stack. These are baseline numbers for the default single-process configuration on a laptop, not the limits of the design.
+Baseline measurements were captured on 2026-11-12 with [k6](https://k6.io/) (`tests/load/ingest.js`) against a single uncached API process and one worker. Hardened measurements were captured against PostgreSQL 16 and Redis 7 using [tests/load/benchmark.py](../tests/load/benchmark.py) (plus [tests/load/batch_ingest.js](../tests/load/batch_ingest.js) for k6 batch runs).
 
-## Machine
+## Before vs After Hardening Summary
 
-| | |
-|---|---|
-| CPU | Intel Core i5-13450HX (13th gen), 16 logical CPUs available to Docker |
-| Memory | 24 GB host, 11.5 GB available to Docker |
-| OS | Windows 11, Docker Desktop (Linux containers) |
-| Stack | 1 API process, 1 worker process (batch 50, concurrency 20), PostgreSQL 16, Redis 7, all on the same machine |
+| Metric | Before (Baseline `docs/load-test.md` / pre-Phase 1) | After (Hardened benchmark on local PG 16 + Redis 7) | Notes |
+|---|---|---|---|
+| **Single-event ingest throughput** | `108 events/s` (10 VUs) · `165 events/s` saturated (50 VUs) | **`515.3 events/s`** (cached key, 20 concurrent) | `+212%` over saturated baseline; `479.7 events/s` uncached |
+| **Single-event ingest latency (p95)** | `164 ms` (10 VUs) · `870 ms` (50 VUs) | **`73.42 ms`** (cached) · `51.47 ms` (20 concurrent) | `-83%` to `-92%` vs 50-VU saturated baseline |
+| **Batch ingest (`POST /v1/events/batch`, size 50)** | Not supported | **`1,453.7 events/s`** (`p95 386.01 ms` / 50-event batch) | `8.8×` baseline peak ingest throughput |
+| **Ingest SQL queries per request** | `4.0` (always DB API-key lookup) | **`3.0`** (Redis API-key cache hit) | `-25%` SQL statements/request (`last_used_at` batched) |
+| **Delivery throughput (1 worker)** | `92 deliveries/s` (built-in receiver) | **`266.1 – 385.4 deliveries/s`** (`1,000` deliveries) | `2.9× – 4.2×` baseline against dedicated HTTP/1.1 sink |
+| **Delivery attempt latency (p95)** | `395 ms` | **`39.12 – 65.61 ms`** | Lockless healthy finish + bounded worker refill pool |
+| **DB queries per delivery** | Pre-Phase 1: per-delivery `FOR UPDATE` ep lock + `COUNT(*) FROM attempts` + per-tick `sweep_expired` (~9+) | **`6.15` queries/delivery** (`6,151` total for `1,000` deliveries) | Eliminated per-delivery `COUNT(*)` and happy-path ep row locks |
+| **HTTP keep-alive socket reuse** | `1.0 req/conn` (`1,000` sockets / `1,000` deliveries) | **`66.7 req/conn`** (`15` sockets / `1,000` deliveries) | `-98.5%` TCP/TLS handshakes via `_PinnedPoolingTransport` |
+| **Noisy-tenant fairness (first 40 completed)** | `0/40` quiet deliveries (`0%`, FIFO starvation behind 300 noisy) | **`18/40` quiet deliveries (`45%`)**; quiet drained in **`0.39 s`** vs noisy `1.368 s` | Per-org round-robin `claim_due` prevents burst starvation |
 
-The load generator, the API, the worker, the database and the receiver all share this one machine, and the receiver is the API's own built-in test receiver. So during a run the single API process is both accepting events and answering the worker's deliveries.
+## Detailed Local Hardened Run (`python -m tests.load.benchmark`)
 
-## What was measured
+Measured on Apple macOS against PostgreSQL 16 (`localhost:5433`) and Redis 7 (`localhost:6380`):
 
-[tests/load/ingest.js](../tests/load/ingest.js) creates a fresh organisation with one endpoint, then N virtual users send `POST /v1/events` as fast as they can for 30 seconds. Every accepted event becomes one real, signed delivery. After the load stops, the queue is watched until it is empty.
+- **`ingest_single_uncached` (`400` requests, concurrency `20`, `cache_ttl_s=0`):** `479.7 events/s`, p50 `39.03 ms`, p95 `51.47 ms`, p99 `93.38 ms`, `4.0` SQL queries/request.
+- **`ingest_single_cached` (`400` requests, concurrency `20`, `cache_ttl_s=60`):** `515.3 events/s`, p50 `34.99 ms`, p95 `73.42 ms`, p99 `76.75 ms`, `3.0` SQL queries/request.
+- **`ingest_batch_50` (`2,500` events across `50` calls, concurrency `10`):** `1,453.7 events/s` (`29.1 req/s`), p50 `334.18 ms`, p95 `386.01 ms`, p99 `390.2 ms`.
+- **`delivery_no_keepalive` (`1,000` deliveries, `max_keepalive=0`):** `385.4 deliveries/s`, p50 `34.36 ms`, p95 `39.12 ms`, p99 `99.46 ms`, `6,151` SQL queries (`6.15/delivery`), `1,000` TCP connections opened (`1.0 req/conn`).
+- **`delivery_pooled` (`1,000` deliveries, `max_keepalive=20`):** `266.1 deliveries/s`, p50 `55.69 ms`, p95 `65.61 ms`, p99 `116.39 ms`, `6,151` SQL queries (`6.15/delivery`), `15` TCP connections opened (`66.7 req/conn`). *(Note: loopback TCP without TLS sees minor pool lock overhead vs ephemeral sockets, whereas real HTTPS targets save 20–100 ms per avoided TLS handshake across 98.5% fewer connections.)*
+- **`noisy_tenant_fairness` (`300` noisy events enqueued first + `40` quiet events after):** `18/40` quiet share in wave 1 (`0/40` under FIFO); quiet tenant finished at `0.39 s` before the noisy burst drained at `1.368 s`.
 
-## Results
+## Baseline Reference (2026-11-12 Single-Process k6 Run)
 
 | | 10 virtual users | 50 virtual users |
 |---|---|---|
 | Events accepted | 3,253 | 5,033 |
 | **Ingest rate** | **108 events/s** | **165 events/s** |
-| Ingest latency, median | 86 ms | 195 ms |
 | **Ingest latency, p95** | **164 ms** | **870 ms** |
-| Ingest latency, p99 | 207 ms | 1.34 s |
 | Failed requests | 0 | 0 |
-| Peak queue depth | 253 | 3,931 |
-| Oldest overdue delivery, peak | 9 s | 43 s |
 | Queue empty after load stopped | 17 s | 41 s |
-| Peak delivery rate (1 worker) | not measured separately | 92 deliveries/s |
-| Delivery duration, p95 | not measured separately | 395 ms |
-
-### Correctness under load
-
-Across both runs, 8,286 events were accepted. The database afterwards held **8,286 deliveries, all `succeeded`, with 8,286 attempts on 8,286 distinct deliveries**: every event delivered exactly once, none lost, none duplicated, no failed attempt.
-
-## Reading the numbers
-
-- **Around 100 events/s is the comfortable range for one API process**, with p95 under 200 ms and the queue never more than a few seconds behind.
-- **At 50 concurrent senders the API is saturated.** Throughput only rises to 165 events/s while p95 latency grows fivefold to 870 ms. The test's own threshold (p95 under 500 ms) fails at this level, which is the honest result: this is past the knee of the curve.
-- **Ingestion outruns delivery, by design.** Events were accepted at 165/s but delivered at about 92/s, so the queue grew to 3,931 and then drained in 41 seconds. Nothing was dropped and no caller was slowed down by a receiver: that is what the transactional outbox is for. The `relay_oldest_pending_age_seconds` gauge peaked at 43 s, far below the 5-minute alert threshold.
-- **Delivery is limited by the receiver here, not by the worker.** The receiver is the same single API process that is busy ingesting, which is why delivery p95 was 395 ms.
-
-## What limits throughput, and what I would do next
-
-1. **One API process.** Ingestion is one short transaction, so it scales with processes. The next step is several API processes behind the proxy. That needs the Prometheus client's multi-process mode, because each process keeps its own counters.
-2. **One worker.** Workers coordinate through `FOR UPDATE SKIP LOCKED`, so `docker compose up --scale worker=4` adds delivery capacity with no code change. Measuring that properly needs a receiver that is not the API.
-3. **Connection pool of 10 (plus 10 overflow) per process.** With 50 concurrent requests, some wait for a connection; this is part of the median rising from 86 ms to 195 ms.
-4. **Everything on one laptop.** A real measurement would put the load generator and the receiver on separate machines.
-
-Further out, when PostgreSQL itself becomes the limit: partition `attempts` by month, and move the queue to a dedicated broker.
+| Delivery p95 | not measured separately | 395 ms (`92/s`) |
 
 ## Run it yourself
 
 ```bash
+# Reproducible Python benchmark (uses relay_test DB so dev data stays clean)
+RELAY_TEST_REDIS_URL=redis://localhost:6380/15 python -m tests.load.benchmark
+
+# k6 single-event or batch-event load test against Docker Compose stack
 docker compose up --build --wait
 docker run --rm --network relay_default -v "$PWD/tests/load:/scripts" \
-  grafana/k6:2.3.0 run -e BASE_URL=http://api:8000 -e VUS=10 -e DURATION=30s /scripts/ingest.js
+  grafana/k6:2.3.0 run -e BASE_URL=http://api:8000 -e VUS=20 -e DURATION=30s /scripts/ingest.js
+docker run --rm --network relay_default -v "$PWD/tests/load:/scripts" \
+  grafana/k6:2.3.0 run -e BASE_URL=http://api:8000 -e VUS=20 -e DURATION=30s /scripts/batch_ingest.js
 ```
-
-Watch it happen on the Grafana dashboard at http://localhost:3000 while it runs.

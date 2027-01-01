@@ -11,3 +11,4 @@ One file per significant decision, copied from [0000-template.md](0000-template.
 | 0005 | SSRF policy: blocked ranges, no redirects | to write |
 | 0006 | One VM, no Kubernetes | to write |
 | 0007 | Time-based table partitioning for events, deliveries, and attempts | proposed |
+| 0008 | Production hardening architecture (queue fairness, auth, features & operations) | accepted |

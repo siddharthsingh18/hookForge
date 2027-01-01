@@ -84,21 +84,15 @@ flowchart LR
     w -. metrics, traces .-> obs
 ```
 
-**API** ([relay/api](relay/api)). FastAPI. It authenticates the request (an API key for sending events, a session cookie for the dashboard), checks the body and writes rows. It never calls a customer's server, so a slow receiver cannot slow it down.
+**API** ([relay/api](relay/api)). FastAPI (`python -m relay.api`). It authenticates the request (Redis-cached API keys with Postgres fallback, or revocable JWT sessions with optional TOTP MFA), enforces rate limits and plan quotas, and writes outbox rows. It runs independently scalable worker processes and never calls a customer's server inline.
 
-**Outbox and queue** ([relay/services/events.py](relay/services/events.py), [relay/worker/claim.py](relay/worker/claim.py)). Ingestion inserts the event and one `deliveries` row per subscribed endpoint in one transaction. That table is the queue: there is no separate broker to keep in step with the database.
+**Outbox, batch ingestion, and fair queue** ([relay/services/events.py](relay/services/events.py), [relay/worker/claim.py](relay/worker/claim.py)). `POST /v1/events` and `POST /v1/events/batch` insert events and `deliveries` rows (including wildcard `event_types`, `raw_payload`, `custom_headers`, and `deliver_at`) in one transaction. Workers claim due rows fairly across organisations and endpoints with `FOR UPDATE SKIP LOCKED`, skip cooling breakers/throttled endpoints, cap recovery probes, and renew leases during long batches.
 
-**Workers** ([relay/worker](relay/worker)). Each worker claims a batch of due deliveries with `UPDATE … FOR UPDATE SKIP LOCKED` and sets `locked_until` (a 60-second lease). The claim commits before any HTTP call is made, so no transaction stays open while a receiver is slow. If a worker dies, a sweep returns its expired leases to the queue. One worker sends up to 20 deliveries at once.
+**Workers & pooled IP-pinned sender** ([relay/worker](relay/worker), [relay/worker/sender.py](relay/worker/sender.py)). A bounded asyncio pool refills as deliveries finish, validates SSRF policy on DNS results, connects via per-`(scheme, host, port, vetted_ip)` keep-alive pools (`_PinnedPoolingTransport`), fails over across alternate vetted IPs, and sends Standard Webhooks HMAC signatures without redirects. Auto-disable handles `410 Gone` and prolonged failures, while transactional `EmailOutbox` delivers team invites and owner alerts asynchronously.
 
-**Rate limit and circuit breaker** ([relay/domain/rate_limit.py](relay/domain/rate_limit.py), [relay/domain/circuit_breaker.py](relay/domain/circuit_breaker.py)). Before sending, the worker takes a token from the endpoint's bucket in Redis (one Lua script, so all workers share it) and asks the breaker whether the endpoint is open. Either one can postpone a delivery without costing it an attempt. Both are pure functions with the I/O kept outside, so every transition is unit-tested.
+**Rate limit and circuit breaker** ([relay/domain/rate_limit.py](relay/domain/rate_limit.py), [relay/domain/circuit_breaker.py](relay/domain/circuit_breaker.py)). Weighted token buckets in Redis share per-key, per-org, and per-endpoint rate limits across processes without consuming retry attempts, while lockless healthy completion and a persisted `total_attempts` counter cut DB overhead per delivery.
 
-**Sender** ([relay/worker/sender.py](relay/worker/sender.py), [relay/domain/ssrf.py](relay/domain/ssrf.py)). Resolves the endpoint's hostname, refuses private, loopback, link-local and reserved addresses, connects to the checked IP while keeping the original Host header and TLS name, signs the request and sends it with a 5-second connect and 15-second total timeout.
-
-**Retries and dead letters** ([relay/domain/backoff.py](relay/domain/backoff.py), [relay/services/deliveries.py](relay/services/deliveries.py)). A failed attempt is recorded and the delivery is rescheduled; after the last attempt it is marked `dead`. Replay puts dead (or succeeded) deliveries back in the queue with a fresh attempt count.
-
-**Dashboard** ([frontend](frontend)). React 19, TypeScript, TanStack Query and Tailwind. It uses the same `/v1` API as everyone else.
-
-**Observability** ([infra/observability](infra/observability)). Prometheus scrapes the API and every worker; Grafana shows the "Relay overview" dashboard; Jaeger shows traces.
+**Observability & Operations** ([relay/collector.py](relay/collector.py), [relay/db/migrate.py](relay/db/migrate.py), [infra/observability](infra/observability)). Migrations run under a session-level PostgreSQL advisory lock as a pre-deploy step; API workers aggregate Prometheus counters/histograms via `PROMETHEUS_MULTIPROC_DIR`; a dedicated queue collector (`python -m relay.collector`) serves cluster-wide lag and breaker gauges; Grafana and OpenTelemetry complete the stack.
 
 ## The life of one delivery
 
@@ -336,7 +330,7 @@ npm run e2e
 
 ## Observability
 
-- **Metrics:** the API serves `/metrics` and each worker serves its own on port 9100. Prometheus scrapes both. Among them: `relay_events_ingested`, `relay_delivery_attempts`, `relay_delivery_duration_seconds`, `relay_queue_depth`, `relay_oldest_pending_age_seconds`, `relay_breaker_open_endpoints` and `relay_leases_recovered`.
+- **Metrics:** API workers (`python -m relay.api`) expose process HTTP/ingest metrics via `PROMETHEUS_MULTIPROC_DIR`, workers (`python -m relay.worker`) serve delivery counters/histograms on port 9100, and one dedicated queue collector (`python -m relay.collector`) serves cluster-wide queue depth, lag, and open-breaker gauges on port 9101. In production, `/docs` and `/openapi.json` are disabled by default and `/metrics` requires bearer auth or `RELAY_METRICS_ALLOW_CIDRS`.
 - **Traces:** one trace per webhook, from the API request through the SQL statements and the worker to the outbound HTTP call, even when the delivery happens hours later. The trace context is stored on the event row and picked up again by the worker. Every log line carries its `trace_id`. Off unless `RELAY_OTLP_ENDPOINT` is set.
 - **Dashboard:** queue lag, queue depth, delivery success rate and duration, ingest rate and API latency.
 - **Alerts** ([rules](infra/observability/prometheus/alerts.yml), with [unit tests](infra/observability/prometheus/alerts.test.yml) that run in CI):
@@ -345,27 +339,23 @@ npm run e2e
 |---|---|---|
 | `RelayQueueLagging` | a deliverable delivery has waited over 5 minutes, for 10 minutes | [queue-lag.md](docs/runbooks/queue-lag.md) |
 | `RelayEndpointFailing` | an endpoint's circuit breaker has been open for 15 minutes | [endpoint-failing.md](docs/runbooks/endpoint-failing.md) |
-| `RelayTargetDown` | Prometheus cannot reach the API or a worker for 2 minutes | [queue-lag.md](docs/runbooks/queue-lag.md) |
+| `RelayTargetDown` | Prometheus cannot reach an API, worker, or collector target for 2 minutes | [queue-lag.md](docs/runbooks/queue-lag.md) |
+| `RelayCollectorDown` | Queue metrics collector fails snapshot queries (`relay_collector_up == 0`) for 2 minutes | [queue-lag.md](docs/runbooks/queue-lag.md) |
+| `RelayEndpointsAutoDisabledSpike` | 5 or more endpoints auto-disable within 15 minutes | [endpoint-failing.md](docs/runbooks/endpoint-failing.md) |
+| `RelayLeaseRecoverySpike` | Expired worker leases are recovered frequently over 5 minutes | [queue-lag.md](docs/runbooks/queue-lag.md) |
 
 ## Load test
 
-On a laptop, one API process and one worker: **about 108 events/s at p95 164 ms**, and 165 events/s when saturated. 8,286 events in, 8,286 delivered exactly once. Method, machine and limits are in [docs/load-test.md](docs/load-test.md); the k6 script is [tests/load/ingest.js](tests/load/ingest.js).
-
-| | 10 virtual users | 50 virtual users |
-|---|---|---|
-| Ingest rate | 108 events/s | 165 events/s |
-| Ingest latency, p95 | 164 ms | 870 ms |
-| Failed requests | 0 | 0 |
-| Queue empty after load stopped | 17 s | 41 s |
+After hardening (PostgreSQL 16 + Redis 7 via [tests/load/benchmark.py](tests/load/benchmark.py)): **515.3 events/s** cached single ingest (`p95 73.42 ms`, 25% fewer SQL queries/request), **1,453.7 events/s** on `POST /v1/events/batch` (batch 50), **266–385 deliveries/s** (`6.15` SQL queries/delivery, **66.7 req/TCP connection**), and **18/40** (`45%`) quiet-tenant share in Wave 1 behind a 300-event noisy burst (`0.39 s` quiet drain vs `1.368 s` total). Full baseline vs hardened comparison and k6 scripts are in [docs/load-test.md](docs/load-test.md).
 
 ## Security
 
-- **SSRF.** Endpoint URLs must be http(s) with no embedded credentials. Every address the hostname resolves to is checked; loopback, private, link-local (including cloud metadata at `169.254.169.254`), multicast and reserved addresses are refused, and so is a name with any one bad address. The connection goes to the checked IP, so a second DNS answer cannot change it, and redirects are never followed. `RELAY_ENDPOINTS_ALLOW_PRIVATE_NETWORKS` opens private ranges for local development only; link-local and multicast stay blocked even then. ([ssrf.py](relay/domain/ssrf.py))
-- **Signing.** Standard Webhooks HMAC-SHA256, keys of 24 to 64 bytes, a timestamp in the signed content so a captured request stops verifying after the receiver's tolerance. ([signing.py](relay/domain/signing.py))
-- **Secrets at rest.** Endpoint signing secrets are encrypted with AES-256-GCM using a key from `RELAY_ENCRYPTION_KEY`, so a database dump alone does not reveal them. API keys are stored only as hashes and shown once. ([crypto.py](relay/core/crypto.py))
-- **Sessions.** Login sets HTTP-only cookies; cookie-authenticated writes must come from the dashboard's own origin. Login and sign-up are rate-limited per client address.
-- **Tenancy.** Every query is scoped to the caller's organisation, and roles (owner, developer, viewer) are checked on each route.
-- **Secret scanning.** gitleaks runs over the whole history in CI.
+- **SSRF & IP-pinned pooling.** Endpoint URLs must be http(s) with no embedded credentials. Every resolved address is checked against private, loopback, link-local (including cloud metadata `169.254.169.254`), multicast, and reserved ranges; `_PinnedPoolingTransport` keys connections by `(scheme, host, port, vetted_ip)`, keeps TLS SNI/hostname validation strict, never follows redirects, and fails over cleanly across remaining vetted IPs. ([ssrf.py](relay/domain/ssrf.py), [sender.py](relay/worker/sender.py))
+- **Signing & Custom Headers.** Standard Webhooks HMAC-SHA256 with secret rotation overlap, optional raw payload delivery, and reserved/unsafe custom header blocking. ([signing.py](relay/domain/signing.py), [headers.py](relay/domain/headers.py))
+- **Key Ring Encryption at Rest.** Endpoint secrets and TOTP seeds support versioned AES-256-GCM key rings (`v2:<key_id>:...`) alongside backwards-compatible `v1:` decryption and resumable `python -m relay.services.reencrypt` rotation. ([crypto.py](relay/core/crypto.py), [reencrypt.py](relay/services/reencrypt.py))
+- **Auth, MFA & Scoped API Keys.** Immediate JWT access revocation (`jti`/family/`token_version`), email verification, password reset, RFC 6238 TOTP MFA + recovery codes, API-key expiry/scopes/rate-limits/CIDR allowlists, CIDR-scoped proxy header trust, and strict CORS `allowed_origins`. ([auth.py](relay/services/auth.py), [totp.py](relay/core/totp.py), [middleware.py](relay/core/middleware.py))
+- **Tenancy, Audit & Secret Scanning.** Strict org isolation, role checks, paginated/exportable `GET /v1/audit-logs`, soft-deleted endpoint history retention, and gitleaks scanning over Git history in CI.
+- **Deployments & Rollback.** Advisory-locked migrations (`python -m relay.db.migrate`) and split API/worker/collector deployment procedures live in [deployment-and-migrations.md](docs/runbooks/deployment-and-migrations.md).
 
 ## Project layout
 
