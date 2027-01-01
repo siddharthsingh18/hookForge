@@ -153,6 +153,20 @@ _PURGE_PASSWORD_RESET_TOKENS = text(
     """
 )
 
+_PURGE_EMAIL_OUTBOX = text(
+    """
+    DELETE FROM email_outbox
+    WHERE id IN (
+        SELECT id
+        FROM email_outbox
+        WHERE status IN ('sent', 'failed') AND created_at < :cutoff
+        ORDER BY created_at
+        LIMIT :batch_size
+        FOR UPDATE SKIP LOCKED
+    )
+    """
+)
+
 
 async def _run_purge_batch(
     session: AsyncSession, statement: TextClause, *, cutoff: datetime, batch_size: int
@@ -315,3 +329,24 @@ async def purge_expired_auth_tokens(
             log.info(log_event, count=subtotal)
             deleted += subtotal
     return deleted
+
+
+async def purge_old_email_outbox(
+    sessions: async_sessionmaker[AsyncSession],
+    *,
+    cutoff: datetime,
+    batch_size: int,
+    max_batches: int = 1000,
+    should_stop: Callable[[], bool] | None = None,
+) -> int:
+    """Delete sent/failed email outbox records older than ``cutoff``."""
+    return await _purge_in_batches(
+        sessions,
+        statement=_PURGE_EMAIL_OUTBOX,
+        cutoff=cutoff,
+        batch_size=batch_size,
+        max_batches=max_batches,
+        counter=metrics.EMAIL_OUTBOX_PURGED,
+        log_event="retention.email_outbox_deleted",
+        should_stop=should_stop,
+    )

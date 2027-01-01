@@ -4,13 +4,15 @@ import uuid
 from datetime import datetime, timedelta
 from typing import Annotated
 
-from fastapi import APIRouter
+from fastapi import APIRouter, BackgroundTasks, Request
 from pydantic import BaseModel, EmailStr, Field, StringConstraints
 from sqlalchemy import select
+from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from relay.api.auth import OrganizationOut
 from relay.api.deps import (
     CurrentUser,
+    EmailSenderDep,
     OrgDep,
     OwnerDep,
     SessionDep,
@@ -21,6 +23,7 @@ from relay.db.models import Membership, User
 from relay.domain.enums import Role
 from relay.services import auth as auth_service
 from relay.services import members as member_service
+from relay.services import notifications
 
 router = APIRouter(prefix="/orgs", tags=["organisations"])
 
@@ -138,10 +141,16 @@ async def list_invitations(context: OwnerDep, session: SessionDep) -> list[Invit
 
 @router.post("/current/invitations", status_code=201)
 async def create_invitation(
-    body: CreateInvitationRequest, context: OwnerDep, session: SessionDep, settings: SettingsDep
+    body: CreateInvitationRequest,
+    background_tasks: BackgroundTasks,
+    request: Request,
+    context: OwnerDep,
+    session: SessionDep,
+    settings: SettingsDep,
+    email_sender: EmailSenderDep,
 ) -> InvitationCreated:
-    """Invite someone by email address. The response carries the link's token,
-    once: build the link, send it to them, and it cannot be shown again."""
+    """Invite someone by email address and asynchronously queue their invitation email."""
+    outbox_ids: list[uuid.UUID] = []
     invitation, token = await member_service.create_invitation(
         session,
         org_id=context.org_id,
@@ -150,7 +159,19 @@ async def create_invitation(
         actor_user_id=context.user.id,
         now=utc_now(),
         ttl=timedelta(days=settings.invitation_ttl_days),
+        frontend_base_url=settings.frontend_base_url,
+        outbox_ids_out=outbox_ids,
     )
+    if outbox_ids:
+        sessions = request.app.state.session_factory
+        assert isinstance(sessions, async_sessionmaker)  # noqa: S101
+        background_tasks.add_task(
+            notifications.dispatch_outbox_email,
+            sessions,
+            email_sender,
+            outbox_ids[0],
+            max_attempts=settings.email_outbox_max_attempts,
+        )
     return InvitationCreated(
         id=invitation.id,
         email=invitation.email,

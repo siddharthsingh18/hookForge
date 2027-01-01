@@ -125,6 +125,11 @@ class Settings(BaseSettings):
     password_reset_ttl_minutes: int = Field(default=60, ge=5, le=1440)
     mfa_challenge_ttl_seconds: int = Field(default=300, ge=60, le=900)
     require_verified_email: bool = False
+    notification_alert_cooldown_seconds: int = Field(default=3600, ge=0, le=86_400)
+    email_outbox_batch_size: int = Field(default=50, ge=1, le=500)
+    email_outbox_poll_interval_seconds: float = Field(default=5.0, gt=0, le=300)
+    email_outbox_max_attempts: int = Field(default=5, ge=1, le=20)
+    email_outbox_retention_days: int = Field(default=14, ge=1, le=365)
 
     # Demo data (python -m relay.seed). The demo account's password is meant to
     # be shared with visitors, so it is not a secret; change it all the same.

@@ -27,7 +27,7 @@ from relay.core import security
 from relay.core.errors import AppError
 from relay.db.models import Invitation, Membership, Organization, User
 from relay.domain.enums import Role
-from relay.services import audit
+from relay.services import audit, notifications
 from relay.services.auth import normalize_email
 
 
@@ -143,6 +143,8 @@ async def create_invitation(
     actor_user_id: uuid.UUID,
     now: datetime,
     ttl: timedelta,
+    frontend_base_url: str = "http://localhost:8080",
+    outbox_ids_out: list[uuid.UUID] | None = None,
 ) -> tuple[Invitation, str]:
     """Invite ``email``. Returns the invitation and its token; the token is given
     out exactly once, here."""
@@ -169,16 +171,32 @@ async def create_invitation(
     )
 
     token = secrets.token_urlsafe(32)
+    expires_at = now + ttl
     invitation = Invitation(
         org_id=org_id,
         email=email,
         role=role,
         token_hash=security.hash_token(token),
         invited_by=actor_user_id,
-        expires_at=now + ttl,
+        expires_at=expires_at,
     )
     session.add(invitation)
     await session.flush()
+    org_name = await session.scalar(select(Organization.name).where(Organization.id == org_id))
+    outbox_id = await notifications.enqueue_invitation_email(
+        session,
+        org_id=org_id,
+        invitation_id=invitation.id,
+        organization_name=org_name or "Relay",
+        to_email=email,
+        role=role.value,
+        token=token,
+        expires_at=expires_at,
+        frontend_base_url=frontend_base_url,
+        now=now,
+    )
+    if outbox_id is not None and outbox_ids_out is not None:
+        outbox_ids_out.append(outbox_id)
     audit.record(
         session,
         org_id=org_id,

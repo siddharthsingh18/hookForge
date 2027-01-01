@@ -7,6 +7,7 @@ from prometheus_client import start_http_server
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from relay.core.config import Settings, get_settings
+from relay.core.email import build_email_sender
 from relay.core.live import LivePublisher
 from relay.core.logging import configure_logging
 from relay.core.redis import create_redis
@@ -19,7 +20,7 @@ from relay.domain.rate_limit import RateLimiter
 from relay.domain.ssrf import AddressPolicy
 from relay.worker.deliver import DeliveryProcessor
 from relay.worker.loop import DeliveryWorker, install_signal_handlers, new_worker_id
-from relay.worker.maintenance import ApiKeyUsageFlusher, MaintenanceWorker
+from relay.worker.maintenance import ApiKeyUsageFlusher, EmailOutboxWorker, MaintenanceWorker
 from relay.worker.sender import Sender, system_resolver
 
 
@@ -104,6 +105,13 @@ async def _main(settings: Settings) -> None:
         redis=redis,
         poll_interval=settings.api_key_last_used_flush_interval_seconds,
     )
+    email_outbox_worker = EmailOutboxWorker(
+        sessions=sessions,
+        sender=build_email_sender(settings),
+        poll_interval=settings.email_outbox_poll_interval_seconds,
+        batch_size=settings.email_outbox_batch_size,
+        max_attempts=settings.email_outbox_max_attempts,
+    )
     if settings.worker_metrics_port:
         # A tiny HTTP server on its own thread, for Prometheus to scrape.
         start_http_server(settings.worker_metrics_port)
@@ -112,10 +120,16 @@ async def _main(settings: Settings) -> None:
         worker.request_stop()
         maintenance.request_stop()
         usage_flusher.request_stop()
+        email_outbox_worker.request_stop()
 
     install_signal_handlers(stop)
     try:
-        await asyncio.gather(worker.run(), maintenance.run(), usage_flusher.run())
+        await asyncio.gather(
+            worker.run(),
+            maintenance.run(),
+            usage_flusher.run(),
+            email_outbox_worker.run(),
+        )
     finally:
         await sender.aclose()
         await redis.aclose()

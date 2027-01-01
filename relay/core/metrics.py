@@ -70,6 +70,15 @@ AUDIT_LOGS_PURGED = Counter(
     "relay_retention_audit_logs_deleted",
     "Old audit log entries deleted by retention.",
 )
+EMAIL_OUTBOX_PURGED = Counter(
+    "relay_retention_email_outbox_deleted",
+    "Old sent or failed outbox emails deleted by retention.",
+)
+ENDPOINTS_AUTO_DISABLED = Counter(
+    "relay_endpoints_auto_disabled",
+    "Endpoints automatically disabled due to 410 Gone or prolonged failure.",
+    ["reason"],
+)
 DEMO_RESETS = Counter(
     "relay_demo_resets",
     "Times the public demo's data was wiped and seeded again.",
