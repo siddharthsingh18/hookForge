@@ -15,6 +15,7 @@ from relay.domain.rate_limit import BucketState, RateDecision
 _TAKE = """
 local rate = tonumber(ARGV[1])
 local capacity = tonumber(ARGV[2])
+local cost = tonumber(ARGV[3])
 local time = redis.call('TIME')
 local now = tonumber(time[1]) + tonumber(time[2]) / 1000000
 
@@ -29,11 +30,11 @@ end
 
 local allowed = 0
 local retry_after = 0
-if tokens >= 1 then
-  tokens = tokens - 1
+if tokens >= cost then
+  tokens = tokens - cost
   allowed = 1
 else
-  retry_after = (1 - tokens) / rate
+  retry_after = (cost - tokens) / rate
 end
 
 redis.call('HSET', KEYS[1], 'tokens', tostring(tokens), 'ts', tostring(now))
@@ -47,10 +48,14 @@ class RedisRateLimiter:
     def __init__(self, redis: Redis) -> None:
         self._script = redis.register_script(_TAKE)
 
-    async def acquire(self, key: str, *, rate: float, capacity: float) -> RateDecision:
+    async def acquire(
+        self, key: str, *, rate: float, capacity: float, cost: float = 1.0
+    ) -> RateDecision:
+        if rate <= 0 or capacity <= 0 or cost <= 0:
+            raise ValueError("rate, capacity and cost must be positive")
         allowed, tokens, now, retry_after = cast(
             tuple[int, str, str, str],
-            await self._script(keys=[f"ratelimit:{key}"], args=[rate, capacity]),
+            await self._script(keys=[f"ratelimit:{key}"], args=[rate, capacity, cost]),
         )
         return RateDecision(
             bool(int(allowed)), BucketState(float(tokens), float(now)), float(retry_after)

@@ -80,7 +80,7 @@ _PER_ENDPOINT = text(
            count(*) FILTER (WHERE a.error_kind IS NULL) AS succeeded,
            count(*) FILTER (WHERE a.error_kind IS NOT NULL) AS failed
     FROM attempts a
-    JOIN deliveries d ON d.id = a.delivery_id
+    JOIN deliveries d ON d.id = a.delivery_id AND d.org_id = a.org_id
     WHERE a.org_id = :org_id AND a.started_at >= :since
     GROUP BY d.endpoint_id, date_trunc('hour', a.started_at, 'UTC')
     """

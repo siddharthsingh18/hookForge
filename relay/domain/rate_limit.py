@@ -55,6 +55,8 @@ def take(
 
 
 class RateLimiter(Protocol):
-    async def acquire(self, key: str, *, rate: float, capacity: float) -> RateDecision:
-        """Take one token from the bucket named ``key``."""
+    async def acquire(
+        self, key: str, *, rate: float, capacity: float, cost: float = 1.0
+    ) -> RateDecision:
+        """Take ``cost`` tokens from the bucket named ``key``."""
         ...

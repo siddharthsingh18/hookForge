@@ -281,7 +281,7 @@ _HEALTH = text(
            count(*) FILTER (WHERE a.error_kind IS NULL) AS successes,
            percentile_cont(0.95) WITHIN GROUP (ORDER BY a.duration_ms) AS p95_ms
     FROM attempts a
-    JOIN deliveries d ON d.id = a.delivery_id
+    JOIN deliveries d ON d.id = a.delivery_id AND d.org_id = a.org_id
     WHERE a.org_id = :org_id AND a.started_at >= :since
     GROUP BY d.endpoint_id
     """

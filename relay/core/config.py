@@ -101,6 +101,12 @@ class Settings(BaseSettings):
     login_attempts_per_minute: int = Field(default=10, ge=1)
     registrations_per_hour: int = Field(default=10, ge=1)
 
+    # Event ingestion limits (0 disables the corresponding limit)
+    ingest_org_rate_limit_per_sec: float = Field(default=500.0, ge=0)
+    ingest_key_rate_limit_per_sec: float = Field(default=250.0, ge=0)
+    max_queued_deliveries_per_org: int = Field(default=100_000, ge=0)
+    max_batch_events: int = Field(default=100, ge=1, le=500)
+
     # API key auth cache
     api_key_cache_ttl_seconds: int = Field(default=60, ge=0, le=3600)
     api_key_last_used_flush_interval_seconds: float = Field(default=30.0, gt=0, le=3600)
