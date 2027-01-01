@@ -378,7 +378,7 @@ option {
   }
 
   @starting-style {
-    ::picker(select):popover-open {
+    select:open::picker(select) {
       opacity: 0;
       translate: 0 -4px;
     }

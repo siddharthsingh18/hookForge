@@ -1,9 +1,10 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { MemoryRouter } from "react-router-dom";
-import { describe, expect, it } from "vitest";
+import { MemoryRouter, Route, Routes, useNavigate } from "react-router-dom";
+import { describe, expect, it, vi } from "vitest";
 import { App } from "./App";
+import { lazyNamed, RouteBoundary } from "./components/RouteBoundary";
 import { EMPTY_DASHBOARD, fakeApi, sessionAs } from "./test/helpers";
 
 function renderApp(path = "/") {
@@ -153,5 +154,75 @@ describe("App", () => {
     await waitFor(() =>
       expect(screen.queryByRole("button", { name: "Add endpoint" })).not.toBeInTheDocument(),
     );
+  });
+
+  it("shows loading state while lazy route resolves and recovers from chunk-load errors", async () => {
+    const user = userEvent.setup();
+    let resolvePending!: (mod: { DemoPage: () => string }) => void;
+    const PendingLazy = lazyNamed(
+      () =>
+        new Promise<{ DemoPage: () => string }>((resolve) => {
+          resolvePending = resolve;
+        }),
+      "DemoPage",
+    );
+
+    let failAttempt = 0;
+    const FlakyLazy = lazyNamed(() => {
+      failAttempt += 1;
+      if (failAttempt === 1) {
+        return Promise.reject(new TypeError("Failed to fetch dynamically imported module"));
+      }
+      return Promise.resolve({ RecoveredPage: () => "Recovered route body" });
+    }, "RecoveredPage");
+
+    const onReload = vi.fn();
+    function NavControls() {
+      const navigate = useNavigate();
+      return (
+        <div>
+          <button type="button" onClick={() => navigate("/flaky")}>
+            Go flaky
+          </button>
+          <button type="button" onClick={() => navigate("/ok")}>
+            Go ok
+          </button>
+        </div>
+      );
+    }
+
+    render(
+      <MemoryRouter initialEntries={["/slow"]}>
+        <NavControls />
+        <RouteBoundary onReload={onReload}>
+          <Routes>
+            <Route path="/slow" element={<PendingLazy />} />
+            <Route path="/flaky" element={<FlakyLazy />} />
+            <Route path="/ok" element={<div>Working route</div>} />
+          </Routes>
+        </RouteBoundary>
+      </MemoryRouter>,
+    );
+
+    // Loading state appears while dynamic import is in flight.
+    expect(screen.getByRole("status")).toBeInTheDocument();
+    resolvePending({ DemoPage: () => "Loaded lazily" });
+    expect(await screen.findByText("Loaded lazily")).toBeInTheDocument();
+
+    // Navigating to a failing chunk renders chunk error recovery controls.
+    await user.click(screen.getByRole("button", { name: "Go flaky" }));
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent("Page failed to load");
+
+    await user.click(screen.getByRole("button", { name: "Reload page" }));
+    expect(onReload).toHaveBeenCalledTimes(1);
+
+    // Clicking Try again re-invokes the dynamic importer and renders once resolved.
+    await user.click(screen.getByRole("button", { name: "Try again" }));
+    expect(await screen.findByText("Recovered route body")).toBeInTheDocument();
+
+    // Navigating away after an error also resets cleanly.
+    await user.click(screen.getByRole("button", { name: "Go ok" }));
+    expect(await screen.findByText("Working route")).toBeInTheDocument();
   });
 });

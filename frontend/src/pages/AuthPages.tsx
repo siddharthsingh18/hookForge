@@ -617,7 +617,7 @@ export function VerifyEmailPage({ session }: { session: Session | null }) {
           )}
           {resend.isError && <ErrorState error={resend.error} />}
         </div>
-      ) : verify.isPending ? (
+      ) : verify.isPending || verify.isIdle ? (
         <LoadingState label="Verifying your email address…" rows={2} />
       ) : verify.isSuccess ? (
         <div className="space-y-4">

@@ -5,6 +5,7 @@ import { motion } from "motion/react";
 import { useTheme } from "../lib/theme";
 import { SPRING } from "./motionkit";
 import { CloseIcon, Logo, LogoutIcon, MenuIcon, MoonIcon, SunIcon } from "./icons";
+import { RouteBoundary } from "./RouteBoundary";
 import { cx } from "./ui";
 
 /** Tabs in two groups: watching deliveries, then setting things up. */
@@ -229,7 +230,9 @@ export function Layout() {
 
       <main id="main" className="mx-auto max-w-6xl px-4 py-8 md:px-8 md:py-12">
         {/* Page changes animate through the View Transitions API (see index.css). */}
-        <Outlet />
+        <RouteBoundary>
+          <Outlet />
+        </RouteBoundary>
       </main>
     </div>
   );
