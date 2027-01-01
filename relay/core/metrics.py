@@ -19,6 +19,33 @@ from prometheus_client import REGISTRY, CollectorRegistry, Counter, Histogram, m
 from prometheus_client.metrics_core import Metric
 from prometheus_client.registry import Collector
 
+
+def multiproc_dir() -> str | None:
+    """Return the configured Prometheus multiprocess directory path, if set."""
+    raw = os.environ.get("PROMETHEUS_MULTIPROC_DIR")
+    if not raw:
+        return None
+    stripped = raw.strip()
+    return stripped or None
+
+
+def prepare_multiproc_dir(path: str | None = None, *, clean: bool = False) -> Path | None:
+    """Ensure the Prometheus multiprocess shard directory exists (optionally cleaning .db files)."""
+    target = path or multiproc_dir()
+    if not target:
+        return None
+    os.environ["PROMETHEUS_MULTIPROC_DIR"] = target
+    directory = Path(target)
+    directory.mkdir(parents=True, exist_ok=True)
+    if clean:
+        for shard in directory.glob("*.db"):
+            shard.unlink(missing_ok=True)
+    return directory
+
+
+# Ensure PROMETHEUS_MULTIPROC_DIR exists before module-level Counter/Histogram mmap init.
+prepare_multiproc_dir()
+
 # ---------------------------------------------------------------------- ingest
 EVENTS_INGESTED = Counter(
     "relay_events_ingested",
@@ -96,29 +123,6 @@ HTTP_REQUEST_DURATION = Histogram(
 )
 
 QUEUE_STATUSES = ("pending", "retrying", "in_flight")
-
-
-def multiproc_dir() -> str | None:
-    """Return the configured Prometheus multiprocess directory path, if set."""
-    raw = os.environ.get("PROMETHEUS_MULTIPROC_DIR")
-    if not raw:
-        return None
-    stripped = raw.strip()
-    return stripped or None
-
-
-def prepare_multiproc_dir(path: str | None = None, *, clean: bool = False) -> Path | None:
-    """Ensure the Prometheus multiprocess shard directory exists (optionally cleaning .db files)."""
-    target = path or multiproc_dir()
-    if not target:
-        return None
-    os.environ["PROMETHEUS_MULTIPROC_DIR"] = target
-    directory = Path(target)
-    directory.mkdir(parents=True, exist_ok=True)
-    if clean:
-        for shard in directory.glob("*.db"):
-            shard.unlink(missing_ok=True)
-    return directory
 
 
 def mark_process_dead(pid: int | None = None) -> None:

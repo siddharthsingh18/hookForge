@@ -91,3 +91,18 @@ def test_ensure_api_multiproc_dir_prepares_and_cleans_shards(tmp_path: Path) -> 
             os.environ.pop("PROMETHEUS_MULTIPROC_DIR", None)
         else:
             os.environ["PROMETHEUS_MULTIPROC_DIR"] = prev
+
+
+def test_importing_metrics_creates_missing_multiproc_dir(tmp_path: Path) -> None:
+    mp_dir = tmp_path / "nested" / "prom-dir"
+    env = os.environ.copy()
+    env["PROMETHEUS_MULTIPROC_DIR"] = str(mp_dir)
+    proc = subprocess.run(
+        [sys.executable, "-c", "import relay.api.__main__"],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert mp_dir.is_dir()
