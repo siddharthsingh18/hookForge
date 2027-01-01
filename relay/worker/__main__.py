@@ -12,6 +12,7 @@ from relay.core.config import Settings, get_settings
 from relay.core.email import build_email_sender
 from relay.core.live import LivePublisher
 from relay.core.logging import configure_logging
+from relay.core.metrics import build_scrape_registry, mark_process_dead, prepare_multiproc_dir
 from relay.core.redis import create_redis
 from relay.core.redis_rate_limit import RedisRateLimiter
 from relay.core.telemetry import configure_tracing, instrument_engine, instrument_http_client
@@ -132,8 +133,9 @@ async def _main(settings: Settings) -> None:
         max_attempts=settings.email_outbox_max_attempts,
     )
     if settings.worker_metrics_port:
+        prepare_multiproc_dir(settings.prometheus_multiproc_dir)
         # A tiny HTTP server on its own thread, for Prometheus to scrape.
-        start_http_server(settings.worker_metrics_port)
+        start_http_server(settings.worker_metrics_port, registry=build_scrape_registry())
 
     def stop() -> None:
         worker.request_stop()
@@ -157,6 +159,7 @@ async def _main(settings: Settings) -> None:
         await sender.aclose()
         await redis.aclose()
         await engine.dispose()
+        mark_process_dead()
         if tracer_provider is not None:
             tracer_provider.shutdown()  # flush spans still in the buffer
 
