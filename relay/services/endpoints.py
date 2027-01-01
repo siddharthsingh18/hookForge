@@ -23,7 +23,16 @@ from relay.services.receivers import is_builtin_receiver_url
 @dataclass(frozen=True, slots=True)
 class Actor:
     org_id: uuid.UUID
-    user_id: uuid.UUID
+    user_id: uuid.UUID | None = None
+    api_key_id: uuid.UUID | None = None
+
+
+def _audit_details(actor: Actor, details: dict[str, Any] | None = None) -> dict[str, Any] | None:
+    if actor.api_key_id is None:
+        return details
+    merged = dict(details or {})
+    merged["api_key_id"] = str(actor.api_key_id)
+    return merged
 
 
 def validate_url(url: str, settings: Settings) -> None:
@@ -125,7 +134,7 @@ async def create_endpoint(
         action="endpoint.created",
         target_type="endpoint",
         target_id=endpoint.id,
-        details={"url": url},
+        details=_audit_details(actor, {"url": url}),
     )
     await session.commit()
     await session.refresh(endpoint)
@@ -157,7 +166,7 @@ async def update_endpoint(
             action="endpoint.updated",
             target_type="endpoint",
             target_id=endpoint.id,
-            details={"fields": sorted(changes)},
+            details=_audit_details(actor, {"fields": sorted(changes)}),
         )
     await session.commit()
     await session.refresh(endpoint)
@@ -174,7 +183,7 @@ async def delete_endpoint(session: AsyncSession, actor: Actor, endpoint_id: uuid
         action="endpoint.deleted",
         target_type="endpoint",
         target_id=endpoint_id,
-        details={"url": endpoint.url},
+        details=_audit_details(actor, {"url": endpoint.url}),
     )
     await session.commit()
 
@@ -199,6 +208,7 @@ async def set_status(
             action=f"endpoint.{'resumed' if status is EndpointStatus.ACTIVE else 'paused'}",
             target_type="endpoint",
             target_id=endpoint.id,
+            details=_audit_details(actor),
         )
     await session.commit()
     await session.refresh(endpoint)
@@ -241,6 +251,7 @@ async def rotate_secret(
         action="endpoint.secret_rotated",
         target_type="endpoint",
         target_id=endpoint.id,
+        details=_audit_details(actor),
     )
     await session.commit()
     return secret, old_expires_at

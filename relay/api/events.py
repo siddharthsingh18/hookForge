@@ -8,7 +8,13 @@ from typing import Annotated, Any, Literal
 from fastapi import APIRouter, Header, Query, Request, Response
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError
 
-from relay.api.deps import ApiKeyDep, OrgDep, RedisDep, SessionDep, SettingsDep
+from relay.api.deps import (
+    EventsReadActorDep,
+    EventsWriteKeyDep,
+    RedisDep,
+    SessionDep,
+    SettingsDep,
+)
 from relay.api.endpoints import EventType
 from relay.api.pagination import DEFAULT_PAGE_SIZE, MAX_PAGE_SIZE, Page, encode_cursor, newest_first
 from relay.core.errors import AppError
@@ -175,7 +181,7 @@ def _parse_batch_item(raw: Any, index: int) -> BatchEventInput | AppError:
 async def ingest_event(
     request: Request,
     response: Response,
-    context: ApiKeyDep,
+    context: EventsWriteKeyDep,
     session: SessionDep,
     redis: RedisDep,
     settings: SettingsDep,
@@ -195,7 +201,11 @@ async def ingest_event(
     """
     event_in = _parse_event(await _read_body(request, settings.max_event_bytes))
     await event_service.enforce_ingest_rate_limits(
-        redis, org_id=context.org_id, api_key_id=context.api_key_id, settings=settings
+        redis,
+        org_id=context.org_id,
+        api_key_id=context.api_key_id,
+        settings=settings,
+        key_rate_limit_per_sec=context.rate_limit_per_sec,
     )
     result = await event_service.create_event(
         session,
@@ -226,7 +236,7 @@ async def ingest_event(
 )
 async def ingest_events_batch(
     request: Request,
-    context: ApiKeyDep,
+    context: EventsWriteKeyDep,
     session: SessionDep,
     redis: RedisDep,
     settings: SettingsDep,
@@ -252,6 +262,7 @@ async def ingest_events_batch(
         org_id=context.org_id,
         api_key_id=context.api_key_id,
         settings=settings,
+        key_rate_limit_per_sec=context.rate_limit_per_sec,
         cost=float(len(envelope.items)),
     )
 
@@ -306,7 +317,7 @@ async def ingest_events_batch(
 
 @router.get("")
 async def list_events(
-    context: OrgDep,
+    context: EventsReadActorDep,
     session: SessionDep,
     type: Annotated[EventType | None, Query(description="Only this event type")] = None,
     since: Annotated[
@@ -331,5 +342,7 @@ async def list_events(
 
 
 @router.get("/{event_id}")
-async def get_event(event_id: uuid.UUID, context: OrgDep, session: SessionDep) -> EventOut:
+async def get_event(
+    event_id: uuid.UUID, context: EventsReadActorDep, session: SessionDep
+) -> EventOut:
     return EventOut.model_validate(await event_service.get_event(session, context.org_id, event_id))

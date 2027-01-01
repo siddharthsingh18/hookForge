@@ -11,6 +11,7 @@ Every tenant-scoped route depends on ``OrgContext`` or ``ApiKeyContext``, so a
 handler never sees a request without knowing which organisation it is for.
 """
 
+import ipaddress
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass
@@ -28,7 +29,7 @@ from relay.core.crypto import SecretBox
 from relay.core.email import EmailSender
 from relay.core.errors import AppError
 from relay.db.models import Membership, User
-from relay.domain.enums import Role
+from relay.domain.enums import ApiKeyScope, Role
 from relay.services import api_keys as api_key_service
 from relay.services import auth as auth_service
 
@@ -201,6 +202,43 @@ OwnerDep = Annotated[OrgContext, Depends(require_role(Role.OWNER))]
 class ApiKeyContext:
     org_id: uuid.UUID
     api_key_id: uuid.UUID
+    scopes: frozenset[str] = frozenset({ApiKeyScope.EVENTS_WRITE.value})
+    rate_limit_per_sec: int | None = None
+
+
+def _check_api_key_ip(request: Request, allowed_cidrs: tuple[str, ...]) -> None:
+    if not allowed_cidrs:
+        return
+    client_host = request.client.host if request.client else None
+    if not client_host:
+        raise AppError(
+            403,
+            "api_key_ip_not_allowed",
+            "This IP address is not permitted to use this API key.",
+        )
+    try:
+        client_ip = ipaddress.ip_address(client_host)
+    except ValueError as exc:
+        raise AppError(
+            403,
+            "api_key_ip_not_allowed",
+            "This IP address is not permitted to use this API key.",
+        ) from exc
+    if not any(client_ip in ipaddress.ip_network(cidr, strict=False) for cidr in allowed_cidrs):
+        raise AppError(
+            403,
+            "api_key_ip_not_allowed",
+            "This IP address is not permitted to use this API key.",
+        )
+
+
+def _ensure_scope(scopes: frozenset[str], required: ApiKeyScope) -> None:
+    if required.value not in scopes:
+        raise AppError(
+            403,
+            "insufficient_scope",
+            f"This API key lacks the required '{required.value}' scope.",
+        )
 
 
 async def api_key_context(
@@ -225,7 +263,81 @@ async def api_key_context(
             "Send a valid API key as 'Authorization: Bearer <key>'.",
             headers={"WWW-Authenticate": "Bearer"},
         )
-    return ApiKeyContext(api_key.org_id, api_key.id)
+    _check_api_key_ip(request, api_key.allowed_cidrs)
+    return ApiKeyContext(
+        org_id=api_key.org_id,
+        api_key_id=api_key.id,
+        scopes=frozenset(api_key.scopes),
+        rate_limit_per_sec=api_key.rate_limit_per_sec,
+    )
 
 
 ApiKeyDep = Annotated[ApiKeyContext, Depends(api_key_context)]
+
+
+def require_api_key_scope(
+    required: ApiKeyScope,
+) -> Callable[[ApiKeyContext], Awaitable[ApiKeyContext]]:
+    async def dependency(context: ApiKeyDep) -> ApiKeyContext:
+        _ensure_scope(context.scopes, required)
+        return context
+
+    return dependency
+
+
+EventsWriteKeyDep = Annotated[
+    ApiKeyContext, Depends(require_api_key_scope(ApiKeyScope.EVENTS_WRITE))
+]
+
+
+@dataclass(frozen=True, slots=True)
+class Actor:
+    org_id: uuid.UUID
+    user_id: uuid.UUID | None = None
+    api_key_id: uuid.UUID | None = None
+
+
+def require_actor(
+    *allowed_roles: Role, scope: ApiKeyScope
+) -> Callable[
+    [Request, AsyncSession, Redis, Settings, uuid.UUID | None],
+    Awaitable[Actor],
+]:
+    async def dependency(
+        request: Request,
+        session: SessionDep,
+        redis: RedisDep,
+        settings: SettingsDep,
+        x_org_id: Annotated[uuid.UUID | None, Header()] = None,
+    ) -> Actor:
+        bearer = _bearer_token(request)
+        if bearer is not None and bearer.startswith(security.API_KEY_MARKER):
+            key_ctx = await api_key_context(request, session, redis, settings)
+            if x_org_id is not None and x_org_id != key_ctx.org_id:
+                raise AppError(404, "organization_not_found", "No such organisation.")
+            _ensure_scope(key_ctx.scopes, scope)
+            return Actor(org_id=key_ctx.org_id, api_key_id=key_ctx.api_key_id)
+
+        user = await current_user(request, session, redis, settings)
+        org = await org_context(user, session, settings, x_org_id)
+        if org.role not in allowed_roles:
+            raise AppError(403, "forbidden", "Your role does not allow this action.")
+        return Actor(org_id=org.org_id, user_id=org.user.id)
+
+    return dependency
+
+
+EndpointReadActorDep = Annotated[
+    Actor,
+    Depends(
+        require_actor(Role.OWNER, Role.DEVELOPER, Role.VIEWER, scope=ApiKeyScope.ENDPOINTS_READ)
+    ),
+]
+EndpointWriteActorDep = Annotated[
+    Actor,
+    Depends(require_actor(Role.OWNER, Role.DEVELOPER, scope=ApiKeyScope.ENDPOINTS_WRITE)),
+]
+EventsReadActorDep = Annotated[
+    Actor,
+    Depends(require_actor(Role.OWNER, Role.DEVELOPER, Role.VIEWER, scope=ApiKeyScope.EVENTS_READ)),
+]

@@ -2,19 +2,21 @@
 
 import json
 import uuid
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-from typing import cast
+from typing import Any, cast
 
 from redis.asyncio import Redis
 from redis.exceptions import RedisError
-from sqlalchemy import select, text, update
+from sqlalchemy import or_, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from relay.core import security
 from relay.core.errors import AppError
 from relay.core.logging import get_logger
 from relay.db.models import ApiKey
+from relay.domain.enums import ApiKeyScope
 from relay.services import audit
 
 log = get_logger("relay.api_keys")
@@ -23,6 +25,8 @@ log = get_logger("relay.api_keys")
 # database write on every single event.
 _LAST_USED_RESOLUTION = timedelta(minutes=1)
 _LAST_USED_HASH = "apikey:last_used"
+
+DEFAULT_API_KEY_SCOPES: tuple[str, ...] = (ApiKeyScope.EVENTS_WRITE.value,)
 
 _CACHE_IF_NOT_REVOKED = """
 if redis.call('EXISTS', KEYS[2]) == 0 then
@@ -57,6 +61,10 @@ _BATCH_UPDATE_LAST_USED = text(
 class AuthenticatedApiKey:
     id: uuid.UUID
     org_id: uuid.UUID
+    scopes: tuple[str, ...] = DEFAULT_API_KEY_SCOPES
+    rate_limit_per_sec: int | None = None
+    allowed_cidrs: tuple[str, ...] = ()
+    expires_at: datetime | None = None
 
 
 def _auth_cache_key(key_hash: str) -> str:
@@ -71,13 +79,70 @@ def _seen_debounce_key(key_id: uuid.UUID) -> str:
     return f"apikey:seen:{key_id}"
 
 
+def _serialize_key(api_key: ApiKey) -> str:
+    return json.dumps(
+        {
+            "id": str(api_key.id),
+            "org_id": str(api_key.org_id),
+            "scopes": list(api_key.scopes),
+            "rate_limit_per_sec": api_key.rate_limit_per_sec,
+            "allowed_cidrs": list(api_key.allowed_cidrs) if api_key.allowed_cidrs else [],
+            "expires_at": api_key.expires_at.isoformat() if api_key.expires_at else None,
+        }
+    )
+
+
+def _deserialize_key(raw: str) -> AuthenticatedApiKey:
+    data = json.loads(raw)
+    expires_raw = data.get("expires_at")
+    return AuthenticatedApiKey(
+        id=uuid.UUID(data["id"]),
+        org_id=uuid.UUID(data["org_id"]),
+        scopes=tuple(data.get("scopes") or DEFAULT_API_KEY_SCOPES),
+        rate_limit_per_sec=data.get("rate_limit_per_sec"),
+        allowed_cidrs=tuple(data.get("allowed_cidrs") or ()),
+        expires_at=datetime.fromisoformat(expires_raw) if expires_raw else None,
+    )
+
+
+def _from_row(api_key: ApiKey) -> AuthenticatedApiKey:
+    return AuthenticatedApiKey(
+        id=api_key.id,
+        org_id=api_key.org_id,
+        scopes=tuple(api_key.scopes) if api_key.scopes else DEFAULT_API_KEY_SCOPES,
+        rate_limit_per_sec=api_key.rate_limit_per_sec,
+        allowed_cidrs=tuple(api_key.allowed_cidrs) if api_key.allowed_cidrs else (),
+        expires_at=api_key.expires_at,
+    )
+
+
 async def create_api_key(
-    session: AsyncSession, *, org_id: uuid.UUID, name: str, actor_user_id: uuid.UUID, live: bool
+    session: AsyncSession,
+    *,
+    org_id: uuid.UUID,
+    name: str,
+    actor_user_id: uuid.UUID,
+    live: bool,
+    scopes: Sequence[str] | None = None,
+    expires_at: datetime | None = None,
+    rate_limit_per_sec: int | None = None,
+    allowed_cidrs: Sequence[str] | None = None,
 ) -> tuple[ApiKey, str]:
     """Create a key. The second value is the full key: it is returned exactly
     once, here, and cannot be recovered afterwards."""
     key, prefix, key_hash = security.new_api_key(live=live)
-    api_key = ApiKey(org_id=org_id, name=name.strip(), prefix=prefix, key_hash=key_hash)
+    normalized_scopes = sorted(set(scopes)) if scopes else list(DEFAULT_API_KEY_SCOPES)
+    normalized_cidrs = list(dict.fromkeys(allowed_cidrs)) if allowed_cidrs else None
+    api_key = ApiKey(
+        org_id=org_id,
+        name=name.strip(),
+        prefix=prefix,
+        key_hash=key_hash,
+        scopes=normalized_scopes,
+        expires_at=expires_at,
+        rate_limit_per_sec=rate_limit_per_sec,
+        allowed_cidrs=normalized_cidrs,
+    )
     session.add(api_key)
     await session.flush()
     audit.record(
@@ -87,7 +152,14 @@ async def create_api_key(
         action="api_key.created",
         target_type="api_key",
         target_id=api_key.id,
-        details={"name": api_key.name, "prefix": prefix},
+        details={
+            "name": api_key.name,
+            "prefix": prefix,
+            "scopes": normalized_scopes,
+            "expires_at": expires_at.isoformat() if expires_at else None,
+            "rate_limit_per_sec": rate_limit_per_sec,
+            "allowed_cidrs": normalized_cidrs,
+        },
     )
     await session.commit()
     return api_key, key
@@ -98,6 +170,53 @@ async def list_api_keys(session: AsyncSession, org_id: uuid.UUID) -> list[ApiKey
         select(ApiKey).where(ApiKey.org_id == org_id).order_by(ApiKey.created_at.desc(), ApiKey.id)
     )
     return list(result)
+
+
+async def update_api_key(
+    session: AsyncSession,
+    *,
+    org_id: uuid.UUID,
+    key_id: uuid.UUID,
+    actor_user_id: uuid.UUID,
+    changes: dict[str, Any],
+    redis: Redis | None = None,
+) -> ApiKey:
+    api_key = await session.scalar(
+        select(ApiKey).where(ApiKey.id == key_id, ApiKey.org_id == org_id)
+    )
+    if api_key is None:
+        raise AppError(404, "api_key_not_found", "No such API key.")
+    if api_key.revoked_at is not None:
+        raise AppError(409, "api_key_revoked", "Cannot update a revoked API key.")
+
+    if "scopes" in changes and changes["scopes"] is not None:
+        changes["scopes"] = sorted(set(changes["scopes"]))
+    if "allowed_cidrs" in changes and changes["allowed_cidrs"] is not None:
+        cidrs = list(dict.fromkeys(changes["allowed_cidrs"]))
+        changes["allowed_cidrs"] = cidrs or None
+
+    for field, value in changes.items():
+        setattr(api_key, field, value)
+
+    if changes:
+        audit.record(
+            session,
+            org_id=org_id,
+            actor_user_id=actor_user_id,
+            action="api_key.updated",
+            target_type="api_key",
+            target_id=api_key.id,
+            details={"fields": sorted(changes)},
+        )
+    await session.commit()
+    await session.refresh(api_key)
+
+    if redis is not None and changes:
+        try:
+            await redis.delete(_auth_cache_key(api_key.key_hash))
+        except RedisError as exc:
+            log.warning("api_keys.redis_unavailable", op="invalidate", error=type(exc).__name__)
+    return api_key
 
 
 async def revoke_api_key(
@@ -155,7 +274,7 @@ async def authenticate_api_key(
     redis: Redis | None = None,
     cache_ttl_seconds: int = 60,
 ) -> AuthenticatedApiKey | None:
-    """Return the active key matching ``key``, or ``None``.
+    """Return the active, unexpired key matching ``key``, or ``None``.
 
     Uses Redis with a short TTL when available and falls back cleanly to
     PostgreSQL if Redis is down.
@@ -174,10 +293,10 @@ async def authenticate_api_key(
             if is_revoked:
                 return None
             if cached is not None:
-                data = json.loads(cached)
-                authenticated = AuthenticatedApiKey(
-                    id=uuid.UUID(data["id"]), org_id=uuid.UUID(data["org_id"])
-                )
+                authenticated = _deserialize_key(cached)
+                if authenticated.expires_at is not None and authenticated.expires_at <= now:
+                    await redis.delete(_auth_cache_key(key_hash))
+                    return None
                 try:
                     await _queue_last_used(redis, authenticated.id, now)
                 except RedisError as exc:
@@ -190,12 +309,16 @@ async def authenticate_api_key(
             redis_up = False
 
     api_key = await session.scalar(
-        select(ApiKey).where(ApiKey.key_hash == key_hash, ApiKey.revoked_at.is_(None))
+        select(ApiKey).where(
+            ApiKey.key_hash == key_hash,
+            ApiKey.revoked_at.is_(None),
+            or_(ApiKey.expires_at.is_(None), ApiKey.expires_at > now),
+        )
     )
     if api_key is None:
         return None
 
-    authenticated = AuthenticatedApiKey(id=api_key.id, org_id=api_key.org_id)
+    authenticated = _from_row(api_key)
 
     if redis_up and redis is not None:
         try:
@@ -211,11 +334,14 @@ async def authenticate_api_key(
                 )
             elif now - api_key.last_used_at > _LAST_USED_RESOLUTION:
                 await _queue_last_used(redis, api_key.id, now)
-            payload = json.dumps({"id": str(api_key.id), "org_id": str(api_key.org_id)})
+            effective_ttl = cache_ttl_seconds
+            if api_key.expires_at is not None:
+                remaining = max(1, int((api_key.expires_at - now).total_seconds()))
+                effective_ttl = min(effective_ttl, remaining)
             script = redis.register_script(_CACHE_IF_NOT_REVOKED)
             await script(
                 keys=[_auth_cache_key(key_hash), _revoked_cache_key(key_hash)],
-                args=[payload, cache_ttl_seconds],
+                args=[_serialize_key(api_key), effective_ttl],
             )
             return authenticated
         except RedisError as exc:

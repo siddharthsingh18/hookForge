@@ -9,10 +9,10 @@ from fastapi import APIRouter
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 from redis.exceptions import RedisError
 
+from relay.api.deps import Actor as CallerActor
 from relay.api.deps import (
-    EditorDep,
-    OrgContext,
-    OrgDep,
+    EndpointReadActorDep,
+    EndpointWriteActorDep,
     RedisDep,
     SecretBoxDep,
     SessionDep,
@@ -23,7 +23,7 @@ from relay.core.logging import get_logger
 from relay.domain.enums import BreakerState, EndpointStatus
 from relay.services import endpoints as endpoint_service
 from relay.services import events as event_service
-from relay.services.endpoints import Actor
+from relay.services.endpoints import Actor as ServiceActor
 
 router = APIRouter(prefix="/endpoints", tags=["endpoints"])
 log = get_logger("relay.endpoints")
@@ -82,12 +82,14 @@ class TestEventSent(BaseModel):
     event_id: uuid.UUID
 
 
-def _actor(context: OrgContext) -> Actor:
-    return Actor(org_id=context.org_id, user_id=context.user.id)
+def _actor(context: CallerActor) -> ServiceActor:
+    return ServiceActor(
+        org_id=context.org_id, user_id=context.user_id, api_key_id=context.api_key_id
+    )
 
 
 @router.get("")
-async def list_endpoints(context: OrgDep, session: SessionDep) -> list[EndpointOut]:
+async def list_endpoints(context: EndpointReadActorDep, session: SessionDep) -> list[EndpointOut]:
     endpoints = await endpoint_service.list_endpoints(session, context.org_id)
     return [EndpointOut.model_validate(endpoint) for endpoint in endpoints]
 
@@ -95,7 +97,7 @@ async def list_endpoints(context: OrgDep, session: SessionDep) -> list[EndpointO
 @router.post("", status_code=201)
 async def create_endpoint(
     body: CreateEndpointRequest,
-    context: EditorDep,
+    context: EndpointWriteActorDep,
     session: SessionDep,
     settings: SettingsDep,
     box: SecretBoxDep,
@@ -125,7 +127,10 @@ class EndpointHealthOut(BaseModel):
 # Declared before /{endpoint_id} so "health" is not read as an id.
 @router.get("/health")
 async def endpoint_health(
-    context: OrgDep, session: SessionDep, redis: RedisDep, settings: SettingsDep
+    context: EndpointReadActorDep,
+    session: SessionDep,
+    redis: RedisDep,
+    settings: SettingsDep,
 ) -> list[EndpointHealthOut]:
     """Success rate and p95 latency of each endpoint over the last 24 hours."""
     cache_key = f"stats:endpoint_health:{context.org_id}"
@@ -164,7 +169,9 @@ async def endpoint_health(
 
 
 @router.get("/{endpoint_id}")
-async def get_endpoint(endpoint_id: uuid.UUID, context: OrgDep, session: SessionDep) -> EndpointOut:
+async def get_endpoint(
+    endpoint_id: uuid.UUID, context: EndpointReadActorDep, session: SessionDep
+) -> EndpointOut:
     endpoint = await endpoint_service.get_endpoint(session, context.org_id, endpoint_id)
     return EndpointOut.model_validate(endpoint)
 
@@ -173,7 +180,7 @@ async def get_endpoint(endpoint_id: uuid.UUID, context: OrgDep, session: Session
 async def update_endpoint(
     endpoint_id: uuid.UUID,
     body: UpdateEndpointRequest,
-    context: EditorDep,
+    context: EndpointWriteActorDep,
     session: SessionDep,
     settings: SettingsDep,
 ) -> EndpointOut:
@@ -191,7 +198,10 @@ async def update_endpoint(
 
 @router.delete("/{endpoint_id}", status_code=204)
 async def delete_endpoint(
-    endpoint_id: uuid.UUID, context: EditorDep, session: SessionDep, redis: RedisDep
+    endpoint_id: uuid.UUID,
+    context: EndpointWriteActorDep,
+    session: SessionDep,
+    redis: RedisDep,
 ) -> None:
     await endpoint_service.delete_endpoint(session, _actor(context), endpoint_id)
     try:
@@ -205,7 +215,7 @@ async def delete_endpoint(
 
 @router.post("/{endpoint_id}/pause")
 async def pause_endpoint(
-    endpoint_id: uuid.UUID, context: EditorDep, session: SessionDep
+    endpoint_id: uuid.UUID, context: EndpointWriteActorDep, session: SessionDep
 ) -> EndpointOut:
     """Stop sending to this endpoint. New events are still queued for it and are
     delivered after it is resumed."""
@@ -217,7 +227,7 @@ async def pause_endpoint(
 
 @router.post("/{endpoint_id}/resume")
 async def resume_endpoint(
-    endpoint_id: uuid.UUID, context: EditorDep, session: SessionDep
+    endpoint_id: uuid.UUID, context: EndpointWriteActorDep, session: SessionDep
 ) -> EndpointOut:
     endpoint = await endpoint_service.set_status(
         session, _actor(context), endpoint_id, EndpointStatus.ACTIVE
@@ -228,7 +238,7 @@ async def resume_endpoint(
 @router.post("/{endpoint_id}/rotate-secret")
 async def rotate_secret(
     endpoint_id: uuid.UUID,
-    context: EditorDep,
+    context: EndpointWriteActorDep,
     session: SessionDep,
     settings: SettingsDep,
     box: SecretBoxDep,
@@ -243,7 +253,7 @@ async def rotate_secret(
 
 @router.post("/{endpoint_id}/test", status_code=202)
 async def send_test_event(
-    endpoint_id: uuid.UUID, context: EditorDep, session: SessionDep
+    endpoint_id: uuid.UUID, context: EndpointWriteActorDep, session: SessionDep
 ) -> TestEventSent:
     """Queue a ``relay.test`` event for this endpoint only."""
     endpoint = await endpoint_service.get_endpoint(session, context.org_id, endpoint_id)

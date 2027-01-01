@@ -92,14 +92,18 @@ async def enforce_ingest_rate_limits(
     org_id: uuid.UUID,
     api_key_id: uuid.UUID,
     settings: Settings,
+    key_rate_limit_per_sec: int | None = None,
     cost: float = 1.0,
 ) -> None:
     """Enforce per-key then per-org ingest token buckets in Redis (fail-open if Redis is down)."""
     checks: list[tuple[str, str, float]] = []
-    if settings.ingest_key_rate_limit_per_sec > 0:
-        checks.append(
-            ("api_key", f"ingest:key:{api_key_id}", settings.ingest_key_rate_limit_per_sec)
-        )
+    key_rate = (
+        float(key_rate_limit_per_sec)
+        if key_rate_limit_per_sec is not None
+        else settings.ingest_key_rate_limit_per_sec
+    )
+    if key_rate > 0:
+        checks.append(("api_key", f"ingest:key:{api_key_id}", key_rate))
     if settings.ingest_org_rate_limit_per_sec > 0:
         checks.append(
             ("organization", f"ingest:org:{org_id}", settings.ingest_org_rate_limit_per_sec)
