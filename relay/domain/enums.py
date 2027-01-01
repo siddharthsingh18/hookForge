@@ -58,3 +58,15 @@ class ReceiverMode(StrEnum):
     RATE_LIMIT = "rate_limit"  # 429 with Retry-After
     SLOW = "slow"  # waits delay_ms, then 200
     TIMEOUT = "timeout"  # holds the connection until the sender gives up
+
+
+class PlanTier(StrEnum):
+    FREE = "free"
+    PRO = "pro"
+    ENTERPRISE = "enterprise"
+
+
+class EmailOutboxStatus(StrEnum):
+    PENDING = "pending"
+    SENT = "sent"
+    FAILED = "failed"

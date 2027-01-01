@@ -11,12 +11,14 @@ Conventions:
 """
 
 import uuid
-from datetime import datetime
+from datetime import date, datetime
 from enum import StrEnum
 from typing import Annotated, Any
 
 from sqlalchemy import (
+    BigInteger,
     CheckConstraint,
+    Date,
     DateTime,
     ForeignKey,
     Index,
@@ -33,8 +35,10 @@ from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 from relay.domain.enums import (
     BreakerState,
     DeliveryStatus,
+    EmailOutboxStatus,
     EndpointStatus,
     ErrorKind,
+    PlanTier,
     ReceiverMode,
     Role,
 )
@@ -79,7 +83,10 @@ class Organization(Base):
 
     id: Mapped[UuidPk]
     name: Mapped[str] = mapped_column(String(200))
+    plan: Mapped[str] = mapped_column(String(30), server_default=PlanTier.FREE)
     created_at: Mapped[CreatedAt]
+
+    __table_args__ = (CheckConstraint(_one_of("plan", PlanTier), name="plan_valid"),)
 
 
 class User(Base):
@@ -255,8 +262,10 @@ class Endpoint(Base):
     org_id: Mapped[uuid.UUID] = mapped_column(_fk("organizations.id"), index=True)
     url: Mapped[str] = mapped_column(Text)
     description: Mapped[str] = mapped_column(String(500), server_default="")
-    # Event types this endpoint subscribes to. Empty means "all event types".
+    # Event types this endpoint subscribes to (supports '*' wildcards).
+    # Empty means "all event types".
     event_types: Mapped[list[str]] = mapped_column(ARRAY(String(200)), server_default="{}")
+    custom_headers: Mapped[dict[str, Any]] = mapped_column(server_default="{}")
     status: Mapped[str] = mapped_column(String(20), server_default=EndpointStatus.ACTIVE)
     rate_limit_per_sec: Mapped[int | None]
 
@@ -264,8 +273,12 @@ class Endpoint(Base):
     # survives a Redis restart and is visible with plain SQL.
     breaker_state: Mapped[str] = mapped_column(String(20), server_default=BreakerState.CLOSED)
     consecutive_failures: Mapped[int] = mapped_column(server_default="0")
+    first_failed_at: Mapped[datetime | None]
     breaker_opened_at: Mapped[datetime | None]
     throttled_until: Mapped[datetime | None]
+    disabled_at: Mapped[datetime | None]
+    disabled_reason: Mapped[str | None] = mapped_column(String(100))
+    deleted_at: Mapped[datetime | None]
 
     created_at: Mapped[CreatedAt]
     updated_at: Mapped[datetime] = mapped_column(server_default=func.now(), onupdate=func.now())
@@ -278,6 +291,12 @@ class Endpoint(Base):
             "rate_limit_per_sec IS NULL OR rate_limit_per_sec > 0", name="rate_limit_positive"
         ),
         CheckConstraint("consecutive_failures >= 0", name="consecutive_failures_non_negative"),
+        Index(
+            "ix_endpoints_org_id_active",
+            "org_id",
+            text("created_at DESC"),
+            postgresql_where=text("deleted_at IS NULL"),
+        ),
     )
 
 
@@ -309,6 +328,8 @@ class Event(Base):
     org_id: Mapped[uuid.UUID] = mapped_column(_fk("organizations.id"))
     type: Mapped[str] = mapped_column(String(200))
     payload: Mapped[dict[str, Any]]
+    raw_payload: Mapped[str | None] = mapped_column(Text)
+    deliver_at: Mapped[datetime | None]
     idempotency_key: Mapped[str | None] = mapped_column(String(255))
     # W3C trace context of the request that ingested this event. Workers read
     # it to continue the same trace when they deliver, however much later.
@@ -477,3 +498,50 @@ class AuditLog(Base):
         Index("ix_audit_log_org_id_at", "org_id", text("at DESC")),
         Index("ix_audit_log_at", "at"),
     )
+
+
+class EmailOutbox(Base):
+    """Durable transactional outbox for customer alerts and invitation emails."""
+
+    __tablename__ = "email_outbox"
+
+    id: Mapped[UuidPk]
+    org_id: Mapped[uuid.UUID | None] = mapped_column(_fk("organizations.id"), index=True)
+    kind: Mapped[str] = mapped_column(String(50))
+    dedup_key: Mapped[str] = mapped_column(String(255), unique=True)
+    to_email: Mapped[str] = mapped_column(String(320))
+    subject: Mapped[str] = mapped_column(String(300))
+    text_body: Mapped[str] = mapped_column(Text)
+    scrub_after_send: Mapped[bool] = mapped_column(server_default="false")
+    status: Mapped[str] = mapped_column(String(20), server_default=EmailOutboxStatus.PENDING)
+    attempts: Mapped[int] = mapped_column(server_default="0")
+    next_attempt_at: Mapped[datetime] = mapped_column(server_default=func.now())
+    sent_at: Mapped[datetime | None]
+    last_error: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[CreatedAt]
+
+    __table_args__ = (
+        CheckConstraint(_one_of("status", EmailOutboxStatus), name="status_valid"),
+        CheckConstraint("attempts >= 0", name="attempts_non_negative"),
+        Index(
+            "ix_email_outbox_pending_due",
+            "next_attempt_at",
+            "id",
+            postgresql_where=text("status = 'pending'"),
+        ),
+    )
+
+
+class UsageDaily(Base):
+    """Daily usage counters per organisation for metering and monthly plan quotas."""
+
+    __tablename__ = "usage_daily"
+
+    org_id: Mapped[uuid.UUID] = mapped_column(_fk("organizations.id"), primary_key=True)
+    day: Mapped[date] = mapped_column(Date, primary_key=True)
+    events_ingested: Mapped[int] = mapped_column(BigInteger, server_default="0")
+    deliveries_created: Mapped[int] = mapped_column(BigInteger, server_default="0")
+    deliveries_succeeded: Mapped[int] = mapped_column(BigInteger, server_default="0")
+    deliveries_failed: Mapped[int] = mapped_column(BigInteger, server_default="0")
+    attempts_made: Mapped[int] = mapped_column(BigInteger, server_default="0")
+    updated_at: Mapped[datetime] = mapped_column(server_default=func.now(), onupdate=func.now())
