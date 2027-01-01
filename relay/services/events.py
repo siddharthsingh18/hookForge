@@ -14,26 +14,47 @@ pick the deliveries up afterwards. So a slow or dead receiver can never slow dow
 the API.
 """
 
+import math
 import uuid
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, cast
 
-from sqlalchemy import CursorResult, func, insert, literal, or_, select
+from redis.asyncio import Redis
+from redis.exceptions import RedisError
+from sqlalchemy import CursorResult, func, insert, literal, or_, select, text
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from relay.core import metrics
+from relay.core.config import Settings
 from relay.core.errors import AppError
+from relay.core.logging import get_logger
+from relay.core.redis_rate_limit import RedisRateLimiter
 from relay.core.telemetry import current_traceparent
 from relay.db.models import Delivery, Endpoint, Event
 from relay.domain.enums import EndpointStatus
+
+log = get_logger("relay.events")
 
 TEST_EVENT_TYPE = "relay.test"
 
 # Paused endpoints still get deliveries queued (they wait until resume), so
 # pausing never loses events. Disabled endpoints get nothing.
 _RECEIVING_STATUSES = (EndpointStatus.ACTIVE, EndpointStatus.PAUSED)
+
+_COUNT_QUEUED_CAPPED = text(
+    """
+    SELECT count(*) FROM (
+        SELECT 1
+        FROM deliveries
+        WHERE org_id = :org_id
+          AND status IN ('pending', 'in_flight', 'retrying')
+        LIMIT :cap
+    ) AS capped
+    """
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -44,7 +65,75 @@ class IngestResult:
     replayed: bool
 
 
-async def create_event(
+@dataclass(frozen=True, slots=True)
+class BatchEventInput:
+    event_type: str
+    payload: dict[str, Any]
+    idempotency_key: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class BatchItemOutcome:
+    result: IngestResult | None = None
+    error: AppError | None = None
+
+
+async def count_queued_deliveries_capped(session: AsyncSession, org_id: uuid.UUID, cap: int) -> int:
+    """Count queued deliveries for ``org_id`` up to ``cap`` using the (org_id, status) index."""
+    if cap <= 0:
+        return 0
+    count = await session.scalar(_COUNT_QUEUED_CAPPED, {"org_id": org_id, "cap": cap})
+    return int(count or 0)
+
+
+async def enforce_ingest_rate_limits(
+    redis: Redis,
+    *,
+    org_id: uuid.UUID,
+    api_key_id: uuid.UUID,
+    settings: Settings,
+    cost: float = 1.0,
+) -> None:
+    """Enforce per-key then per-org ingest token buckets in Redis (fail-open if Redis is down)."""
+    checks: list[tuple[str, str, float]] = []
+    if settings.ingest_key_rate_limit_per_sec > 0:
+        checks.append(
+            ("api_key", f"ingest:key:{api_key_id}", settings.ingest_key_rate_limit_per_sec)
+        )
+    if settings.ingest_org_rate_limit_per_sec > 0:
+        checks.append(
+            ("organization", f"ingest:org:{org_id}", settings.ingest_org_rate_limit_per_sec)
+        )
+    if not checks:
+        return
+
+    limiter = RedisRateLimiter(redis)
+    for scope, key, rate in checks:
+        if cost > rate:
+            raise AppError(
+                429,
+                "rate_limited",
+                "Batch size exceeds the per-second rate limit capacity.",
+                {"scope": scope, "limit_per_sec": rate, "cost": cost},
+                headers={"Retry-After": str(max(math.ceil(cost / rate), 1))},
+            )
+        try:
+            decision = await limiter.acquire(key, rate=rate, capacity=rate, cost=cost)
+        except RedisError as exc:
+            log.warning("ingest.rate_limiter_unavailable", scope=scope, error=type(exc).__name__)
+            return
+        if not decision.allowed:
+            retry_after = max(math.ceil(decision.retry_after), 1)
+            raise AppError(
+                429,
+                "rate_limited",
+                "Too many events sent. Please slow down and try again.",
+                {"scope": scope, "retry_after_seconds": retry_after},
+                headers={"Retry-After": str(retry_after)},
+            )
+
+
+async def _insert_event_in_tx(
     session: AsyncSession,
     *,
     org_id: uuid.UUID,
@@ -52,12 +141,10 @@ async def create_event(
     payload: dict[str, Any],
     idempotency_key: str | None,
     only_endpoint_id: uuid.UUID | None = None,
+    max_queued_deliveries: int = 0,
+    queued_so_far: int | None = None,
+    in_savepoint: bool = False,
 ) -> IngestResult:
-    """Store an event and queue its deliveries atomically.
-
-    ``only_endpoint_id`` sends the event to that one endpoint regardless of its
-    subscriptions; it is how "send test event" works.
-    """
     event_id = uuid.uuid4()
     traceparent = current_traceparent()
 
@@ -82,8 +169,25 @@ async def create_event(
     ).first()
 
     if inserted is None:
-        await session.rollback()
+        if not in_savepoint:
+            await session.rollback()
         return await _replay(session, org_id, event_type, payload, idempotency_key)
+
+    if max_queued_deliveries > 0:
+        queued_now = (
+            queued_so_far
+            if queued_so_far is not None
+            else await count_queued_deliveries_capped(session, org_id, max_queued_deliveries)
+        )
+        if queued_now >= max_queued_deliveries:
+            raise AppError(
+                429,
+                "queue_limit_exceeded",
+                "Too many deliveries are currently queued for this organisation.",
+                {"limit": max_queued_deliveries},
+            )
+    else:
+        queued_now = 0
 
     subscribed = select(literal(org_id), literal(event_id), Endpoint.id).where(
         Endpoint.org_id == org_id
@@ -112,8 +216,18 @@ async def create_event(
         ),
     )
 
-    await session.commit()
-    metrics.EVENTS_INGESTED.inc()
+    if (
+        max_queued_deliveries > 0
+        and queued.rowcount > 0
+        and queued_now + queued.rowcount > max_queued_deliveries
+    ):
+        raise AppError(
+            429,
+            "queue_limit_exceeded",
+            "Too many deliveries are currently queued for this organisation.",
+            {"limit": max_queued_deliveries},
+        )
+
     event = Event(
         id=inserted.id,
         org_id=org_id,
@@ -124,6 +238,90 @@ async def create_event(
         created_at=inserted.created_at,
     )
     return IngestResult(event, deliveries_created=queued.rowcount, replayed=False)
+
+
+async def create_event(
+    session: AsyncSession,
+    *,
+    org_id: uuid.UUID,
+    event_type: str,
+    payload: dict[str, Any],
+    idempotency_key: str | None,
+    only_endpoint_id: uuid.UUID | None = None,
+    max_queued_deliveries: int = 0,
+) -> IngestResult:
+    """Store an event and queue its deliveries atomically.
+
+    ``only_endpoint_id`` sends the event to that one endpoint regardless of its
+    subscriptions; it is how "send test event" works.
+    """
+    try:
+        result = await _insert_event_in_tx(
+            session,
+            org_id=org_id,
+            event_type=event_type,
+            payload=payload,
+            idempotency_key=idempotency_key,
+            only_endpoint_id=only_endpoint_id,
+            max_queued_deliveries=max_queued_deliveries,
+        )
+    except Exception:
+        await session.rollback()
+        raise
+
+    if not result.replayed:
+        await session.commit()
+        metrics.EVENTS_INGESTED.inc()
+    return result
+
+
+async def create_events_batch(
+    session: AsyncSession,
+    *,
+    org_id: uuid.UUID,
+    items: Sequence[BatchEventInput | AppError],
+    max_queued_deliveries: int = 0,
+) -> list[BatchItemOutcome]:
+    """Ingest a batch of validated events or per-item errors using savepoints."""
+    outcomes: list[BatchItemOutcome] = []
+    queued_so_far: int | None = (
+        await count_queued_deliveries_capped(session, org_id, max_queued_deliveries)
+        if max_queued_deliveries > 0
+        else None
+    )
+    created_count = 0
+
+    for item in items:
+        if isinstance(item, AppError):
+            outcomes.append(BatchItemOutcome(error=item))
+            continue
+
+        try:
+            async with session.begin_nested():
+                result = await _insert_event_in_tx(
+                    session,
+                    org_id=org_id,
+                    event_type=item.event_type,
+                    payload=item.payload,
+                    idempotency_key=item.idempotency_key,
+                    max_queued_deliveries=max_queued_deliveries,
+                    queued_so_far=queued_so_far,
+                    in_savepoint=True,
+                )
+        except AppError as exc:
+            outcomes.append(BatchItemOutcome(error=exc))
+            continue
+
+        if not result.replayed:
+            created_count += 1
+            if queued_so_far is not None:
+                queued_so_far += result.deliveries_created
+        outcomes.append(BatchItemOutcome(result=result))
+
+    await session.commit()
+    if created_count:
+        metrics.EVENTS_INGESTED.inc(created_count)
+    return outcomes
 
 
 async def _replay(
