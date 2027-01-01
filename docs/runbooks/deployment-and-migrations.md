@@ -23,7 +23,27 @@ This runbook documents production rollout, pre-deploy migrations (guarded by a P
    - **API (`python -m relay.api` / `relay-api`):** Start with `PROMETHEUS_MULTIPROC_DIR` set and `RELAY_METRICS_INCLUDE_QUEUE_GAUGES=false` when deploying with multiple API workers (`RELAY_API_WORKERS > 1`).
    - **Workers (`python -m relay.worker` / `relay-worker`):** Scale independently (`docker compose up -d --scale worker=N`); gracefully finishes in-flight HTTP attempts inside `stop_grace_period: 30s` and flushes Redis usage buffers before exiting.
    - **Queue collector (`python -m relay.collector` / `relay-collector`):** Run **one** collector instance on port `9101` for cluster-wide queue depth, oldest overdue age, and open breaker gauges.
-4. **Encryption key rotation (optional zero-downtime rollout):**
+4. **Metrics endpoint protection (`RELAY_METRICS_AUTH_TOKEN`, `RELAY_METRICS_ALLOW_CIDRS`):**
+   - In `RELAY_ENVIRONMENT=production`, `/docs`, `/redoc`, and `/openapi.json` are disabled (`404`) by default, and `/metrics` **fails closed** across the API (`:8000`), collector (`:9101`), and worker (`:9100`) servers:
+     - `RELAY_METRICS_PUBLIC=true` and catch-all `/0` networks in `RELAY_METRICS_ALLOW_CIDRS` are rejected at startup.
+     - If neither `RELAY_METRICS_AUTH_TOKEN` nor `RELAY_METRICS_ALLOW_CIDRS` is set, `/metrics` returns `404 Not Found`.
+     - If only `RELAY_METRICS_ALLOW_CIDRS` is set, only direct peers (or `RELAY_TRUSTED_PROXY_CIDRS`-verified forwarded client IPs) inside those networks are permitted (`404` otherwise).
+     - If `RELAY_METRICS_AUTH_TOKEN` (minimum 16 characters in production; blank values rejected) is set, scrapes require `Authorization: Bearer <RELAY_METRICS_AUTH_TOKEN>` (`401` otherwise).
+     - If **both** are configured, callers must match the CIDR allowlist **and** supply the bearer token.
+   - Example Prometheus scrape target configuration (placeholders only):
+     ```yaml
+     - job_name: relay-api
+       authorization:
+         type: Bearer
+         credentials_file: /etc/prometheus/secrets/relay_metrics_token
+       static_configs:
+         - targets: ["api.internal.example:8000"]
+     ```
+5. **Edge security headers & CSP rollout (`deploy/render/Caddyfile`, `frontend/Caddyfile`):**
+   - Both edge proxies set `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, and `Referrer-Policy: strict-origin-when-cross-origin` (`deploy/render/Caddyfile` also sets `Strict-Transport-Security: max-age=31536000; includeSubDomains`).
+   - `Content-Security-Policy-Report-Only` is active with `script-src 'self'`, `object-src 'none'`, `frame-ancestors 'none'`, `connect-src 'self'`, `img-src 'self' data:`, and `style-src 'self' 'unsafe-inline'` (required until dynamic JSX `style={{}}` attributes in chart/table layout components are moved to CSS custom properties/classes).
+   - **Enforcing CSP:** Once staging/production telemetry shows zero unexpected violation reports across all workflows (verified zero violations in Playwright `e2e/csp-headers.spec.ts`), rename `Content-Security-Policy-Report-Only` to `Content-Security-Policy`.
+6. **Encryption key rotation (optional zero-downtime rollout):**
    - Step A: Deploy new key ring in `RELAY_ENCRYPTION_KEYS` keeping existing primary ID, or deploy readers first with old primary + new decrypt keys.
    - Step B: Switch `RELAY_ENCRYPTION_PRIMARY_KEY_ID` to the new key ID.
    - Step C: Re-encrypt existing `endpoint_secrets` and `users.mfa_secret_encrypted` in resumable keyset batches:
