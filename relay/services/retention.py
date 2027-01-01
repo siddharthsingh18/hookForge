@@ -20,10 +20,12 @@ for us, then finds nothing to replay. Either way nothing a person asked for is
 silently thrown away.
 """
 
+from collections.abc import Callable
 from datetime import datetime
 from typing import Any, cast
 
-from sqlalchemy import CursorResult, text
+from prometheus_client import Counter
+from sqlalchemy import CursorResult, TextClause, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from relay.core import metrics
@@ -64,15 +66,95 @@ _PURGE_BATCH = text(
     """  # noqa: S608 - the only interpolated value is the constant above
 )
 
+_PURGE_REFRESH_TOKENS = text(
+    """
+    DELETE FROM refresh_tokens
+    WHERE id IN (
+        SELECT id
+        FROM refresh_tokens
+        WHERE expires_at < :cutoff
+           OR (revoked_at IS NOT NULL AND revoked_at < :cutoff)
+        ORDER BY expires_at
+        LIMIT :batch_size
+        FOR UPDATE SKIP LOCKED
+    )
+    """
+)
 
-async def purge_batch(session: AsyncSession, *, cutoff: datetime, batch_size: int) -> int:
-    """Delete at most ``batch_size`` old, finished events. Commits. Returns how many."""
+_PURGE_INVITATIONS = text(
+    """
+    DELETE FROM invitations
+    WHERE id IN (
+        SELECT id
+        FROM invitations
+        WHERE expires_at < :cutoff
+           OR (revoked_at IS NOT NULL AND revoked_at < :cutoff)
+           OR (accepted_at IS NOT NULL AND accepted_at < :cutoff)
+        ORDER BY expires_at
+        LIMIT :batch_size
+        FOR UPDATE SKIP LOCKED
+    )
+    """
+)
+
+_PURGE_AUDIT_LOGS = text(
+    """
+    DELETE FROM audit_log
+    WHERE id IN (
+        SELECT id
+        FROM audit_log
+        WHERE at < :cutoff
+        ORDER BY at
+        LIMIT :batch_size
+        FOR UPDATE SKIP LOCKED
+    )
+    """
+)
+
+
+async def _run_purge_batch(
+    session: AsyncSession, statement: TextClause, *, cutoff: datetime, batch_size: int
+) -> int:
     result = cast(
         CursorResult[Any],
-        await session.execute(_PURGE_BATCH, {"cutoff": cutoff, "batch_size": batch_size}),
+        await session.execute(statement, {"cutoff": cutoff, "batch_size": batch_size}),
     )
     await session.commit()
     return int(result.rowcount)
+
+
+async def purge_batch(session: AsyncSession, *, cutoff: datetime, batch_size: int) -> int:
+    """Delete at most ``batch_size`` old, finished events. Commits. Returns how many."""
+    return await _run_purge_batch(session, _PURGE_BATCH, cutoff=cutoff, batch_size=batch_size)
+
+
+async def _purge_in_batches(
+    sessions: async_sessionmaker[AsyncSession],
+    *,
+    statement: TextClause,
+    cutoff: datetime,
+    batch_size: int,
+    max_batches: int,
+    counter: Counter,
+    log_event: str,
+    should_stop: Callable[[], bool] | None,
+) -> int:
+    total = 0
+    for _ in range(max_batches):
+        if should_stop is not None and should_stop():
+            break
+        async with sessions() as session:
+            deleted = await _run_purge_batch(
+                session, statement, cutoff=cutoff, batch_size=batch_size
+            )
+        total += deleted
+        if deleted:
+            counter.inc(deleted)
+        if deleted < batch_size:
+            break
+    if total:
+        log.info(log_event, count=total, cutoff=cutoff.isoformat())
+    return total
 
 
 async def purge_old_events(
@@ -81,21 +163,79 @@ async def purge_old_events(
     cutoff: datetime,
     batch_size: int,
     max_batches: int = 1000,
+    should_stop: Callable[[], bool] | None = None,
 ) -> int:
-    """Delete every finished event created before ``cutoff``. Returns how many.
+    """Delete every finished event created before ``cutoff``. Returns how many."""
+    return await _purge_in_batches(
+        sessions,
+        statement=_PURGE_BATCH,
+        cutoff=cutoff,
+        batch_size=batch_size,
+        max_batches=max_batches,
+        counter=metrics.EVENTS_PURGED,
+        log_event="retention.events_deleted",
+        should_stop=should_stop,
+    )
 
-    ``max_batches`` bounds one run, so a huge backlog is worked off over several
-    runs instead of keeping one worker busy indefinitely.
-    """
-    total = 0
-    for _ in range(max_batches):
-        async with sessions() as session:
-            deleted = await purge_batch(session, cutoff=cutoff, batch_size=batch_size)
-        total += deleted
-        if deleted:
-            metrics.EVENTS_PURGED.inc(deleted)
-        if deleted < batch_size:
-            break
-    if total:
-        log.info("retention.events_deleted", count=total, cutoff=cutoff.isoformat())
-    return total
+
+async def purge_expired_refresh_tokens(
+    sessions: async_sessionmaker[AsyncSession],
+    *,
+    cutoff: datetime,
+    batch_size: int,
+    max_batches: int = 1000,
+    should_stop: Callable[[], bool] | None = None,
+) -> int:
+    """Delete refresh tokens expired or revoked before ``cutoff``."""
+    return await _purge_in_batches(
+        sessions,
+        statement=_PURGE_REFRESH_TOKENS,
+        cutoff=cutoff,
+        batch_size=batch_size,
+        max_batches=max_batches,
+        counter=metrics.REFRESH_TOKENS_PURGED,
+        log_event="retention.refresh_tokens_deleted",
+        should_stop=should_stop,
+    )
+
+
+async def purge_old_invitations(
+    sessions: async_sessionmaker[AsyncSession],
+    *,
+    cutoff: datetime,
+    batch_size: int,
+    max_batches: int = 1000,
+    should_stop: Callable[[], bool] | None = None,
+) -> int:
+    """Delete invitations expired, revoked, or accepted before ``cutoff``."""
+    return await _purge_in_batches(
+        sessions,
+        statement=_PURGE_INVITATIONS,
+        cutoff=cutoff,
+        batch_size=batch_size,
+        max_batches=max_batches,
+        counter=metrics.INVITATIONS_PURGED,
+        log_event="retention.invitations_deleted",
+        should_stop=should_stop,
+    )
+
+
+async def purge_old_audit_logs(
+    sessions: async_sessionmaker[AsyncSession],
+    *,
+    cutoff: datetime,
+    batch_size: int,
+    max_batches: int = 1000,
+    should_stop: Callable[[], bool] | None = None,
+) -> int:
+    """Delete audit log entries older than ``cutoff``."""
+    return await _purge_in_batches(
+        sessions,
+        statement=_PURGE_AUDIT_LOGS,
+        cutoff=cutoff,
+        batch_size=batch_size,
+        max_batches=max_batches,
+        counter=metrics.AUDIT_LOGS_PURGED,
+        log_event="retention.audit_logs_deleted",
+        should_stop=should_stop,
+    )

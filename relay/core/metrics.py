@@ -58,6 +58,18 @@ EVENTS_PURGED = Counter(
     "relay_retention_events_deleted",
     "Events deleted by the retention job, with their deliveries and attempts.",
 )
+REFRESH_TOKENS_PURGED = Counter(
+    "relay_retention_refresh_tokens_deleted",
+    "Expired or revoked refresh tokens deleted by retention.",
+)
+INVITATIONS_PURGED = Counter(
+    "relay_retention_invitations_deleted",
+    "Expired, revoked or accepted invitations deleted by retention.",
+)
+AUDIT_LOGS_PURGED = Counter(
+    "relay_retention_audit_logs_deleted",
+    "Old audit log entries deleted by retention.",
+)
 DEMO_RESETS = Counter(
     "relay_demo_resets",
     "Times the public demo's data was wiped and seeded again.",
