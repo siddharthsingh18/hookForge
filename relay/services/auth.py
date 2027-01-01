@@ -609,9 +609,13 @@ async def _verify_totp_or_recovery(
     redis: Redis | None = None,
     allow_recovery: bool = True,
 ) -> bool:
-    if user.mfa_secret_encrypted is not None:
+    stripped = code.strip().replace(" ", "")
+    looks_like_totp = (
+        len(stripped) == totp.DEFAULT_DIGITS and stripped.isascii() and stripped.isdigit()
+    )
+    if looks_like_totp and user.mfa_secret_encrypted is not None:
         secret = box.decrypt(user.mfa_secret_encrypted, context=f"mfa:{user.id}")
-        matched_step = totp.verify_totp(secret, code, now=now)
+        matched_step = totp.verify_totp(secret, stripped, now=now)
         if matched_step is not None:
             if redis is not None:
                 try:
