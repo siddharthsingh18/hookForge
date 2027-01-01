@@ -35,7 +35,7 @@ async function readViolations(page: Page): Promise<CspViolation[]> {
   );
 }
 
-test("CSP without style-src 'unsafe-inline' produces zero violations in Report-Only and enforced mode across all routes", async ({
+test("enforced CSP without style-src 'unsafe-inline' produces zero violations across all routes", async ({
   page,
 }) => {
   await attachViolationRecorder(page);
@@ -43,23 +43,30 @@ test("CSP without style-src 'unsafe-inline' produces zero violations in Report-O
     throw err;
   });
 
-  // 1. Verify live Caddy headers exclude style-src 'unsafe-inline'.
-  for (const anonRoute of ["/login", "/forgot-password", "/reset-password", "/verify-email", "/register"]) {
+  // 1. Verify live Caddy headers serve enforcing Content-Security-Policy without style-src 'unsafe-inline'.
+  for (const anonRoute of [
+    "/login",
+    "/forgot-password",
+    "/reset-password",
+    "/verify-email",
+    "/register",
+  ]) {
     const response = await page.goto(anonRoute);
     expect(response).not.toBeNull();
     const headers = response!.headers();
     expect(headers["x-content-type-options"]).toBe("nosniff");
     expect(headers["x-frame-options"]).toBe("DENY");
-    const csp = headers["content-security-policy-report-only"];
+    expect(headers["content-security-policy-report-only"]).toBeUndefined();
+    const csp = headers["content-security-policy"];
     expect(csp).toContain("default-src 'none'");
     expect(csp).toContain("script-src 'self'");
     expect(csp).toContain("style-src 'self'");
     expect(csp).not.toContain("'unsafe-inline'");
   }
 
-  // 2. Register and exercise interactive flows (receiver, endpoint, delivery detail tracker, charts, modals, theme toggle).
+  // 2. Register and exercise interactive flows under enforced CSP (receivers, endpoints, tracker, modals, theme).
   const email = `e2e-csp-${Date.now()}@example.com`;
-  await page.getByLabel("Organisation name").fill("CSP Strict Org");
+  await page.getByLabel("Organisation name").fill("CSP Enforced Org");
   await page.getByLabel("Email").fill(email);
   await page.getByLabel("Password").fill("csp-check-passphrase-1");
   await page.getByRole("button", { name: "Create account" }).click();
@@ -84,13 +91,12 @@ test("CSP without style-src 'unsafe-inline' produces zero violations in Report-O
   await page.getByRole("button", { name: "Send test event" }).first().click();
   await expect(page.getByText(/Test event queued\./)).toBeVisible();
 
-  // Exercise theme toggle & every authenticated page under Report-Only style-src 'self'.
   const themeBtn = page.getByRole("button", { name: /dark|light|theme/i });
   if (await themeBtn.count()) {
     await themeBtn.first().click();
   }
 
-  const authedRoutes = [
+  for (const route of [
     "/overview",
     "/endpoints",
     "/deliveries",
@@ -102,13 +108,11 @@ test("CSP without style-src 'unsafe-inline' produces zero violations in Report-O
     "/usage",
     "/team",
     "/account",
-  ];
-  for (const route of authedRoutes) {
+  ]) {
     await page.goto(route);
     await expect(page.getByRole("navigation", { name: "Main" })).toBeVisible();
   }
 
-  // Exercise DeliveryDetailPage (Tracker timeline + JSON inspector) and <select> dropdown.
   await page.goto("/deliveries");
   const firstDelivery = page.locator("a[href^='/deliveries/']").first();
   if (await firstDelivery.count()) {
@@ -121,33 +125,6 @@ test("CSP without style-src 'unsafe-inline' produces zero violations in Report-O
   await statusSelect.selectOption("pending");
   await expect(statusSelect).toHaveValue("pending");
 
-  const reportOnlyViolations = await readViolations(page);
-  expect(reportOnlyViolations, JSON.stringify(reportOnlyViolations, null, 2)).toEqual([]);
-
-  // 3. Test an ENFORCED Content-Security-Policy (promoting the exact Caddy header to enforcing) across every page.
-  await page.route("**/*", async (route) => {
-    if (route.request().url().includes("/v1/stream/")) {
-      await route.continue();
-      return;
-    }
-    const response = await route.fetch();
-    const headers = { ...response.headers() };
-    const reportOnly = headers["content-security-policy-report-only"];
-    if (reportOnly) {
-      delete headers["content-security-policy-report-only"];
-      headers["content-security-policy"] = reportOnly;
-    }
-    await route.fulfill({ response, headers });
-  });
-
-  for (const route of authedRoutes) {
-    await page.goto(route);
-    await expect(page.getByRole("navigation", { name: "Main" })).toBeVisible();
-  }
-  await page.goto("/overview");
-  await expect(page.getByRole("heading", { name: "Overview", exact: true })).toBeVisible();
-
-  const enforcedViolations = await readViolations(page);
-  await page.unrouteAll({ behavior: "ignoreErrors" });
-  expect(enforcedViolations, JSON.stringify(enforcedViolations, null, 2)).toEqual([]);
+  const violations = await readViolations(page);
+  expect(violations, JSON.stringify(violations, null, 2)).toEqual([]);
 });
