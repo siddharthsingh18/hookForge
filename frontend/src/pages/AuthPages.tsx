@@ -1,19 +1,20 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { type FormEvent, type ReactNode, useState } from "react";
+import { type FormEvent, type ReactNode, useEffect, useRef, useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import { SESSION_QUERY_KEY } from "../auth/AuthProvider";
 import { DispatchBackdrop } from "../components/DispatchBackdrop";
 import { ThemeButton } from "../components/Layout";
 import { ProductStory } from "../components/ProductStory";
 import { Logo } from "../components/icons";
-import { Button, ErrorState, Field, Input, LoadingState } from "../components/ui";
-import { api, fieldErrors, setCurrentOrgId } from "../lib/api";
-import type { InvitationInfo, Session } from "../lib/types";
+import { Button, ErrorState, Field, Input, LoadingState, Notice } from "../components/ui";
+import { api, apiResult, fieldErrors, setCurrentOrgId } from "../lib/api";
+import type { InvitationInfo, MfaChallenge, Session, StatusOut } from "../lib/types";
 import {
   collect,
   emailAddress,
   type Errors,
   hasErrors,
+  mfaCode,
   newPassword,
   requiredText,
 } from "../lib/validate";
@@ -82,18 +83,23 @@ function withInvite(path: string, invite: string | null): string {
   return invite ? `${path}?invite=${encodeURIComponent(invite)}` : path;
 }
 
+function isMfaChallenge(data: Session | MfaChallenge): data is MfaChallenge {
+  return "mfa_required" in data && data.mfa_required;
+}
+
 /** Both forms end the same way: the API set the session cookies, so store the
  *  session and let the router show the dashboard. */
 function useStartSession(path: string) {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: (body: Record<string, string>) =>
-      api<Session>(path, { method: "POST", body, skipRefresh: true }),
-    onSuccess: (session) => {
-      setCurrentOrgId(session.organizations[0]?.id ?? null);
+      apiResult<Session | MfaChallenge>(path, { method: "POST", body, skipRefresh: true }),
+    onSuccess: ({ status, data }) => {
+      if (status === 202 || isMfaChallenge(data)) return;
+      setCurrentOrgId(data.organizations[0]?.id ?? null);
       // Update the session in place. (Clearing the whole cache here would detach
       // the app's subscription to it, and the app would never see the login.)
-      queryClient.setQueryData(SESSION_QUERY_KEY, session);
+      queryClient.setQueryData(SESSION_QUERY_KEY, data);
     },
   });
 }
@@ -101,10 +107,23 @@ function useStartSession(path: string) {
 export function LoginPage() {
   const [params] = useSearchParams();
   const invite = params.get("invite");
+  const queryClient = useQueryClient();
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
+  const [mfaToken, setMfaToken] = useState<string | null>(null);
+  const [code, setCode] = useState("");
   const [errors, setErrors] = useState<Errors<"email" | "password">>({});
+  const [codeError, setCodeError] = useState<string>();
   const login = useStartSession("/v1/auth/login");
+
+  const verifyMfa = useMutation({
+    mutationFn: (payload: { mfa_token: string; code: string }) =>
+      api<Session>("/v1/auth/mfa/verify", { method: "POST", body: payload, skipRefresh: true }),
+    onSuccess: (session) => {
+      setCurrentOrgId(session.organizations[0]?.id ?? null);
+      queryClient.setQueryData(SESSION_QUERY_KEY, session);
+    },
+  });
 
   function submit(event: FormEvent) {
     event.preventDefault();
@@ -117,7 +136,71 @@ export function LoginPage() {
       login.reset(); // drop any earlier server error: the form is what is wrong now
       return;
     }
-    login.mutate({ email: email.trim(), password });
+    login.mutate(
+      { email: email.trim(), password },
+      {
+        onSuccess: ({ data }) => {
+          if (isMfaChallenge(data)) {
+            setMfaToken(data.mfa_token);
+            setCode("");
+            setCodeError(undefined);
+            verifyMfa.reset();
+          }
+        },
+      },
+    );
+  }
+
+  function submitMfa(event: FormEvent) {
+    event.preventDefault();
+    const problem = mfaCode(code);
+    setCodeError(problem);
+    if (problem || !mfaToken) {
+      verifyMfa.reset();
+      return;
+    }
+    verifyMfa.mutate({ mfa_token: mfaToken, code: code.trim() });
+  }
+
+  if (mfaToken !== null) {
+    return (
+      <AuthShell title="Two-factor verification">
+        <form onSubmit={submitMfa} className="space-y-4" noValidate>
+          <p className="text-[13px] leading-relaxed text-fg-2">
+            Enter the 6-digit code from your authenticator app, or one of your saved recovery codes.
+          </p>
+          <Field label="Verification code" error={codeError}>
+            {(props) => (
+              <Input
+                {...props}
+                autoComplete="one-time-code"
+                inputMode="text"
+                placeholder="123456 or A1B2-C3D4"
+                value={code}
+                onChange={(event) => setCode(event.target.value)}
+              />
+            )}
+          </Field>
+          {verifyMfa.isError && <ErrorState error={verifyMfa.error} />}
+          <Button type="submit" variant="primary" className="w-full" busy={verifyMfa.isPending}>
+            Verify and log in
+          </Button>
+          <Button
+            variant="ghost"
+            className="w-full"
+            onClick={() => {
+              setMfaToken(null);
+              setCode("");
+              setCodeError(undefined);
+              verifyMfa.reset();
+              login.reset();
+            }}
+          >
+            Back to log in
+          </Button>
+        </form>
+      </AuthShell>
+    );
   }
 
   return (
@@ -149,17 +232,24 @@ export function LoginPage() {
             />
           )}
         </Field>
-        <Field label="Password" error={errors.password}>
-          {(props) => (
-            <Input
-              {...props}
-              type="password"
-              autoComplete="current-password"
-              value={password}
-              onChange={(event) => setPassword(event.target.value)}
-            />
-          )}
-        </Field>
+        <div>
+          <Field label="Password" error={errors.password}>
+            {(props) => (
+              <Input
+                {...props}
+                type="password"
+                autoComplete="current-password"
+                value={password}
+                onChange={(event) => setPassword(event.target.value)}
+              />
+            )}
+          </Field>
+          <div className="mt-1.5 text-right">
+            <Link to="/forgot-password" className={`text-xs ${LINK}`}>
+              Forgot password?
+            </Link>
+          </div>
+        </div>
         {login.isError && <ErrorState error={login.error} />}
         <Button type="submit" variant="primary" className="w-full" busy={login.isPending}>
           Log in
@@ -290,6 +380,281 @@ export function RegisterPage() {
           {invited ? "Create account and join" : "Create account"}
         </Button>
       </form>
+    </AuthShell>
+  );
+}
+
+export function ForgotPasswordPage() {
+  const [email, setEmail] = useState("");
+  const [clientError, setClientError] = useState<string>();
+  const requestReset = useMutation({
+    mutationFn: (value: string) =>
+      api<StatusOut>("/v1/auth/password-reset/request", {
+        method: "POST",
+        body: { email: value },
+        skipRefresh: true,
+      }),
+  });
+
+  function submit(event: FormEvent) {
+    event.preventDefault();
+    const problem = emailAddress(email);
+    setClientError(problem);
+    if (problem) {
+      requestReset.reset();
+      return;
+    }
+    requestReset.mutate(email.trim());
+  }
+
+  return (
+    <AuthShell
+      title="Reset password"
+      footer={
+        <>
+          Remembered your password?{" "}
+          <Link to="/login" className={LINK}>
+            Back to log in
+          </Link>
+        </>
+      }
+    >
+      {requestReset.isSuccess ? (
+        <div className="space-y-4">
+          <Notice>
+            If an account exists for <strong>{email.trim()}</strong>, a password reset link has been
+            sent.
+          </Notice>
+          <p className="text-xs text-fg-3">
+            In local development without SMTP configured, reset links are written to the API logs.
+          </p>
+          <Link to="/login" className={`inline-block text-[13px] ${LINK}`}>
+            Return to log in
+          </Link>
+        </div>
+      ) : (
+        <form onSubmit={submit} className="space-y-4" noValidate>
+          <p className="text-[13px] leading-relaxed text-fg-2">
+            Enter your account email and we will send a single-use link to choose a new password.
+          </p>
+          <Field label="Email" error={clientError ?? fieldErrors(requestReset.error).email}>
+            {(props) => (
+              <Input
+                {...props}
+                type="email"
+                autoComplete="email"
+                value={email}
+                onChange={(event) => setEmail(event.target.value)}
+              />
+            )}
+          </Field>
+          {requestReset.isError && !clientError && <ErrorState error={requestReset.error} />}
+          <Button type="submit" variant="primary" className="w-full" busy={requestReset.isPending}>
+            Send reset link
+          </Button>
+        </form>
+      )}
+    </AuthShell>
+  );
+}
+
+export function ResetPasswordPage() {
+  const [params] = useSearchParams();
+  const token = params.get("token")?.trim() ?? "";
+  const [password, setPasswordValue] = useState("");
+  const [clientError, setClientError] = useState<string>();
+  const confirmReset = useMutation({
+    mutationFn: (new_password: string) =>
+      api<void>("/v1/auth/password-reset/confirm", {
+        method: "POST",
+        body: { token, new_password },
+        skipRefresh: true,
+      }),
+  });
+
+  function submit(event: FormEvent) {
+    event.preventDefault();
+    const problem = newPassword(password);
+    setClientError(problem);
+    if (problem || !token) {
+      confirmReset.reset();
+      return;
+    }
+    confirmReset.mutate(password);
+  }
+
+  const passwordFieldError = clientError ?? fieldErrors(confirmReset.error).new_password;
+
+  return (
+    <AuthShell
+      title="Choose a new password"
+      footer={
+        <>
+          Need another link?{" "}
+          <Link to="/forgot-password" className={LINK}>
+            Request password reset
+          </Link>
+        </>
+      }
+    >
+      {!token ? (
+        <div className="space-y-4">
+          <ErrorState
+            error={new Error("This password reset link is incomplete or missing its token.")}
+          />
+          <Link to="/forgot-password" className={`inline-block text-[13px] ${LINK}`}>
+            Request a new reset link
+          </Link>
+        </div>
+      ) : confirmReset.isSuccess ? (
+        <div className="space-y-4">
+          <Notice>
+            Your password has been updated and all previous sessions have been logged out.
+          </Notice>
+          <Link
+            to="/login"
+            className="inline-flex h-9 w-full items-center justify-center rounded-[5px] bg-accent px-3.5 text-[13px] font-medium text-on-accent hover:bg-accent-hover"
+          >
+            Log in with new password
+          </Link>
+        </div>
+      ) : (
+        <form onSubmit={submit} className="space-y-4" noValidate>
+          <Field label="New password" hint="At least 10 characters." error={passwordFieldError}>
+            {(props) => (
+              <Input
+                {...props}
+                type="password"
+                autoComplete="new-password"
+                value={password}
+                onChange={(event) => setPasswordValue(event.target.value)}
+              />
+            )}
+          </Field>
+          {confirmReset.isError && !passwordFieldError && (
+            <div className="space-y-2">
+              <ErrorState error={confirmReset.error} />
+              <p className="text-xs text-fg-2">
+                Reset links work once and expire quickly.{" "}
+                <Link to="/forgot-password" className={LINK}>
+                  Request a new reset link
+                </Link>
+                .
+              </p>
+            </div>
+          )}
+          <Button type="submit" variant="primary" className="w-full" busy={confirmReset.isPending}>
+            Reset password
+          </Button>
+        </form>
+      )}
+    </AuthShell>
+  );
+}
+
+export function VerifyEmailPage({ session }: { session: Session | null }) {
+  const [params] = useSearchParams();
+  const token = params.get("token")?.trim() ?? "";
+  const queryClient = useQueryClient();
+  const submittedFor = useRef<string | null>(null);
+
+  const verify = useMutation({
+    mutationFn: (value: string) =>
+      api<void>("/v1/auth/verify-email", {
+        method: "POST",
+        body: { token: value },
+        skipRefresh: true,
+      }),
+    onSuccess: () => {
+      queryClient.setQueryData<Session | null>(SESSION_QUERY_KEY, (current) =>
+        current ? { ...current, user: { ...current.user, email_verified: true } } : current,
+      );
+    },
+  });
+
+  const resend = useMutation({
+    mutationFn: () => api<StatusOut>("/v1/auth/verify-email/resend", { method: "POST" }),
+  });
+
+  useEffect(() => {
+    if (!token || submittedFor.current === token) return;
+    submittedFor.current = token;
+    verify.mutate(token);
+  }, [token, verify]);
+
+  return (
+    <AuthShell
+      title="Email verification"
+      footer={
+        session ? (
+          <Link to="/overview" className={LINK}>
+            Go to dashboard
+          </Link>
+        ) : (
+          <Link to="/login" className={LINK}>
+            Go to log in
+          </Link>
+        )
+      }
+    >
+      {!token ? (
+        <div className="space-y-4">
+          <ErrorState
+            error={new Error("This verification link is incomplete or missing its token.")}
+          />
+          {session && !session.user.email_verified && (
+            <Button
+              variant="primary"
+              className="w-full"
+              busy={resend.isPending}
+              onClick={() => resend.mutate()}
+            >
+              Resend verification email
+            </Button>
+          )}
+          {resend.isSuccess && (
+            <Notice>Verification email requested. Check your inbox or mail logs.</Notice>
+          )}
+          {resend.isError && <ErrorState error={resend.error} />}
+        </div>
+      ) : verify.isPending ? (
+        <LoadingState label="Verifying your email address…" rows={2} />
+      ) : verify.isSuccess ? (
+        <div className="space-y-4">
+          <Notice>Your email address has been verified.</Notice>
+          <Link
+            to={session ? "/overview" : "/login"}
+            className="inline-flex h-9 w-full items-center justify-center rounded-[5px] bg-accent px-3.5 text-[13px] font-medium text-on-accent hover:bg-accent-hover"
+          >
+            {session ? "Continue to dashboard" : "Log in"}
+          </Link>
+        </div>
+      ) : (
+        <div className="space-y-4">
+          <ErrorState error={verify.error} />
+          <p className="text-xs leading-relaxed text-fg-2">
+            Verification links work once and may have expired or already been used.
+          </p>
+          {session && !session.user.email_verified && (
+            <Button
+              variant="primary"
+              className="w-full"
+              busy={resend.isPending}
+              onClick={() => resend.mutate()}
+            >
+              Send a new verification link
+            </Button>
+          )}
+          {resend.isSuccess && (
+            <Notice>
+              {resend.data.status === "already_verified"
+                ? "Your email is already verified."
+                : "A new verification email has been sent."}
+            </Notice>
+          )}
+          {resend.isError && <ErrorState error={resend.error} />}
+        </div>
+      )}
     </AuthShell>
   );
 }
