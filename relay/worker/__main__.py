@@ -1,9 +1,11 @@
 """Entry point: ``python -m relay.worker``."""
 
 import asyncio
+import contextlib
 from datetime import timedelta
 
 from prometheus_client import start_http_server
+from redis.asyncio import Redis
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from relay.core.config import Settings, get_settings
@@ -18,9 +20,15 @@ from relay.domain.backoff import ScheduleBackoff
 from relay.domain.circuit_breaker import BreakerConfig, CircuitBreaker
 from relay.domain.rate_limit import RateLimiter
 from relay.domain.ssrf import AddressPolicy
+from relay.services import usage
 from relay.worker.deliver import DeliveryProcessor
 from relay.worker.loop import DeliveryWorker, install_signal_handlers, new_worker_id
-from relay.worker.maintenance import ApiKeyUsageFlusher, EmailOutboxWorker, MaintenanceWorker
+from relay.worker.maintenance import (
+    ApiKeyUsageFlusher,
+    EmailOutboxWorker,
+    MaintenanceWorker,
+    UsageFlusher,
+)
 from relay.worker.sender import Sender, system_resolver
 
 
@@ -32,6 +40,7 @@ def build_processor(
     rate_limiter: RateLimiter,
     worker_id: str,
     publisher: LivePublisher | None = None,
+    redis: Redis | None = None,
 ) -> DeliveryProcessor:
     return DeliveryProcessor(
         sessions=sessions,
@@ -55,6 +64,7 @@ def build_processor(
         trusted_url_prefix=settings.receiver_url_prefix,
         only_trusted=settings.delivery_only_to_receiver,
         publisher=publisher,
+        redis=redis,
         auto_disable_hours=settings.endpoint_auto_disable_hours,
         auto_disable_max_failures=settings.endpoint_auto_disable_max_failures,
         alert_cooldown_seconds=settings.notification_alert_cooldown_seconds,
@@ -83,6 +93,7 @@ async def _main(settings: Settings) -> None:
         rate_limiter=RedisRateLimiter(redis),
         worker_id=worker_id,
         publisher=LivePublisher(redis),
+        redis=redis,
     )
     worker = DeliveryWorker(
         sessions=sessions,
@@ -108,6 +119,11 @@ async def _main(settings: Settings) -> None:
         redis=redis,
         poll_interval=settings.api_key_last_used_flush_interval_seconds,
     )
+    metering_flusher = UsageFlusher(
+        sessions=sessions,
+        redis=redis,
+        poll_interval=settings.usage_flush_interval_seconds,
+    )
     email_outbox_worker = EmailOutboxWorker(
         sessions=sessions,
         sender=build_email_sender(settings),
@@ -123,6 +139,7 @@ async def _main(settings: Settings) -> None:
         worker.request_stop()
         maintenance.request_stop()
         usage_flusher.request_stop()
+        metering_flusher.request_stop()
         email_outbox_worker.request_stop()
 
     install_signal_handlers(stop)
@@ -131,9 +148,12 @@ async def _main(settings: Settings) -> None:
             worker.run(),
             maintenance.run(),
             usage_flusher.run(),
+            metering_flusher.run(),
             email_outbox_worker.run(),
         )
     finally:
+        with contextlib.suppress(Exception):
+            await usage.flush_usage(sessions, redis)
         await sender.aclose()
         await redis.aclose()
         await engine.dispose()

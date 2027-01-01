@@ -23,7 +23,8 @@ from relay.core.config import Settings
 from relay.core.crypto import SecretBox
 from relay.core.email import EmailSender
 from relay.core.logging import get_logger
-from relay.services import api_keys, demo, notifications, retention
+from relay.domain.enums import PlanTier
+from relay.services import api_keys, demo, notifications, retention, usage
 from relay.worker.loop import Worker
 
 log = get_logger("relay.maintenance")
@@ -80,9 +81,12 @@ class MaintenanceWorker(Worker):
             log.exception("maintenance.step_failed", step=step)
 
     async def _retention(self, now: datetime) -> None:
-        await retention.purge_old_events(
+        await retention.purge_old_events_by_plan(
             self._sessions,
-            cutoff=now - timedelta(days=self._settings.retention_days),
+            now=now,
+            free_days=self._settings.limits_for_plan(PlanTier.FREE).retention_days,
+            pro_days=self._settings.limits_for_plan(PlanTier.PRO).retention_days,
+            enterprise_days=self._settings.limits_for_plan(PlanTier.ENTERPRISE).retention_days,
             batch_size=self._settings.retention_batch_size,
             should_stop=lambda: self.stopping,
         )
@@ -104,9 +108,14 @@ class MaintenanceWorker(Worker):
         )
 
     async def _retention_audit_logs(self, now: datetime) -> None:
-        await retention.purge_old_audit_logs(
+        await retention.purge_old_audit_logs_by_plan(
             self._sessions,
-            cutoff=now - timedelta(days=self._settings.audit_log_retention_days),
+            now=now,
+            free_days=self._settings.limits_for_plan(PlanTier.FREE).audit_retention_days,
+            pro_days=self._settings.limits_for_plan(PlanTier.PRO).audit_retention_days,
+            enterprise_days=self._settings.limits_for_plan(
+                PlanTier.ENTERPRISE
+            ).audit_retention_days,
             batch_size=self._settings.retention_batch_size,
             should_stop=lambda: self.stopping,
         )
@@ -193,4 +202,26 @@ class ApiKeyUsageFlusher(Worker):
             await api_keys.flush_last_used_at(self._sessions, self._redis)
         except Exception:
             log.exception("api_keys.last_used_flush_failed")
+        return False
+
+
+class UsageFlusher(Worker):
+    """Flushes buffered daily usage counters from Redis into ``usage_daily``."""
+
+    def __init__(
+        self,
+        *,
+        sessions: async_sessionmaker[AsyncSession],
+        redis: Redis,
+        poll_interval: float,
+    ) -> None:
+        super().__init__(poll_interval=poll_interval)
+        self._sessions = sessions
+        self._redis = redis
+
+    async def tick(self) -> bool:
+        try:
+            await usage.flush_usage(self._sessions, self._redis)
+        except Exception:
+            log.exception("usage.flush_failed")
         return False

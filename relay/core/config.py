@@ -11,6 +11,8 @@ from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from relay.core.crypto import SecretBox
+from relay.domain.enums import PlanTier
+from relay.domain.plans import PlanLimits
 
 IPNetwork = ipaddress.IPv4Network | ipaddress.IPv6Network
 
@@ -110,6 +112,22 @@ class Settings(BaseSettings):
     retention_batch_size: int = Field(default=1000, ge=1, le=100_000)
     # How often the worker runs its housekeeping (retention, demo reset).
     maintenance_interval_seconds: float = Field(default=300, gt=0, le=86_400)
+
+    # Plan tiers, usage quotas, and per-plan retention
+    enforce_plan_quotas: bool = True
+    plan_free_monthly_events: int = Field(default=100_000, ge=0)
+    plan_pro_monthly_events: int = Field(default=2_000_000, ge=0)
+    plan_enterprise_monthly_events: int = Field(default=0, ge=0)
+    plan_free_max_endpoints: int = Field(default=10, ge=0)
+    plan_pro_max_endpoints: int = Field(default=100, ge=0)
+    plan_enterprise_max_endpoints: int = Field(default=0, ge=0)
+    plan_free_retention_days: int | None = Field(default=None, ge=1, le=3650)
+    plan_pro_retention_days: int | None = Field(default=None, ge=1, le=3650)
+    plan_enterprise_retention_days: int | None = Field(default=None, ge=1, le=3650)
+    plan_free_audit_retention_days: int | None = Field(default=None, ge=1, le=3650)
+    plan_pro_audit_retention_days: int | None = Field(default=None, ge=1, le=3650)
+    plan_enterprise_audit_retention_days: int | None = Field(default=None, ge=1, le=3650)
+    usage_flush_interval_seconds: float = Field(default=15.0, gt=0, le=3600)
 
     # Transactional email (verification, password reset, alerts, invitations)
     email_transport: Literal["memory", "log", "smtp"] | None = None
@@ -242,6 +260,56 @@ class Settings(BaseSettings):
         if self.environment == "test":
             return "memory"
         return "log"
+
+    def limits_for_plan(self, plan: PlanTier | str) -> PlanLimits:
+        tier = PlanTier(plan)
+        if tier is PlanTier.PRO:
+            return PlanLimits(
+                tier=tier,
+                monthly_events=self.plan_pro_monthly_events,
+                max_endpoints=self.plan_pro_max_endpoints,
+                retention_days=(
+                    self.plan_pro_retention_days
+                    if self.plan_pro_retention_days is not None
+                    else max(self.retention_days, 90)
+                ),
+                audit_retention_days=(
+                    self.plan_pro_audit_retention_days
+                    if self.plan_pro_audit_retention_days is not None
+                    else max(self.audit_log_retention_days, 365)
+                ),
+            )
+        if tier is PlanTier.ENTERPRISE:
+            return PlanLimits(
+                tier=tier,
+                monthly_events=self.plan_enterprise_monthly_events,
+                max_endpoints=self.plan_enterprise_max_endpoints,
+                retention_days=(
+                    self.plan_enterprise_retention_days
+                    if self.plan_enterprise_retention_days is not None
+                    else max(self.retention_days, 365)
+                ),
+                audit_retention_days=(
+                    self.plan_enterprise_audit_retention_days
+                    if self.plan_enterprise_audit_retention_days is not None
+                    else max(self.audit_log_retention_days, 730)
+                ),
+            )
+        return PlanLimits(
+            tier=PlanTier.FREE,
+            monthly_events=self.plan_free_monthly_events,
+            max_endpoints=self.plan_free_max_endpoints,
+            retention_days=(
+                self.plan_free_retention_days
+                if self.plan_free_retention_days is not None
+                else self.retention_days
+            ),
+            audit_retention_days=(
+                self.plan_free_audit_retention_days
+                if self.plan_free_audit_retention_days is not None
+                else self.audit_log_retention_days
+            ),
+        )
 
     @field_validator("allowed_origins")
     @classmethod

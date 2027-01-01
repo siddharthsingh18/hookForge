@@ -21,7 +21,7 @@ silently thrown away.
 """
 
 from collections.abc import Callable
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any, cast
 
 from prometheus_client import Counter
@@ -107,6 +107,58 @@ _PURGE_AUDIT_LOGS = text(
         ORDER BY at
         LIMIT :batch_size
         FOR UPDATE SKIP LOCKED
+    )
+    """
+)
+
+_PURGE_BATCH_BY_PLAN = text(
+    f"""
+    WITH candidates AS (
+        SELECT e.id
+        FROM events e
+        JOIN organizations o ON o.id = e.org_id
+        WHERE e.created_at < CASE o.plan
+            WHEN 'enterprise' THEN CAST(:enterprise_cutoff AS timestamptz)
+            WHEN 'pro' THEN CAST(:pro_cutoff AS timestamptz)
+            ELSE CAST(:free_cutoff AS timestamptz)
+        END
+          AND NOT EXISTS (
+              SELECT 1 FROM deliveries d
+              WHERE d.event_id = e.id AND d.status IN {_UNFINISHED}
+          )
+        ORDER BY e.created_at
+        LIMIT :batch_size
+        FOR UPDATE OF e SKIP LOCKED
+    ),
+    locked_deliveries AS (
+        SELECT d.event_id, d.status
+        FROM deliveries d
+        WHERE d.event_id IN (SELECT id FROM candidates)
+        FOR UPDATE
+    )
+    DELETE FROM events
+    WHERE id IN (SELECT id FROM candidates)
+      AND id NOT IN (
+          SELECT event_id FROM locked_deliveries WHERE status IN {_UNFINISHED}
+      )
+    """  # noqa: S608 - _UNFINISHED is a constant
+)
+
+_PURGE_AUDIT_LOGS_BY_PLAN = text(
+    """
+    DELETE FROM audit_log
+    WHERE id IN (
+        SELECT a.id
+        FROM audit_log a
+        JOIN organizations o ON o.id = a.org_id
+        WHERE a.at < CASE o.plan
+            WHEN 'enterprise' THEN CAST(:enterprise_cutoff AS timestamptz)
+            WHEN 'pro' THEN CAST(:pro_cutoff AS timestamptz)
+            ELSE CAST(:free_cutoff AS timestamptz)
+        END
+        ORDER BY a.at
+        LIMIT :batch_size
+        FOR UPDATE OF a SKIP LOCKED
     )
     """
 )
@@ -329,6 +381,96 @@ async def purge_expired_auth_tokens(
             log.info(log_event, count=subtotal)
             deleted += subtotal
     return deleted
+
+
+async def purge_old_events_by_plan(
+    sessions: async_sessionmaker[AsyncSession],
+    *,
+    now: datetime,
+    free_days: int,
+    pro_days: int,
+    enterprise_days: int,
+    batch_size: int,
+    max_batches: int = 1000,
+    should_stop: Callable[[], bool] | None = None,
+) -> int:
+    """Delete finished events exceeding each organisation's plan retention."""
+    total = 0
+    params = {
+        "free_cutoff": now - timedelta(days=free_days),
+        "pro_cutoff": now - timedelta(days=pro_days),
+        "enterprise_cutoff": now - timedelta(days=enterprise_days),
+        "batch_size": batch_size,
+    }
+    for _ in range(max_batches):
+        if should_stop is not None and should_stop():
+            break
+        async with sessions() as session:
+            result = cast(
+                CursorResult[Any],
+                await session.execute(_PURGE_BATCH_BY_PLAN, params),
+            )
+            await session.commit()
+            deleted = int(result.rowcount)
+        total += deleted
+        if deleted:
+            metrics.EVENTS_PURGED.inc(deleted)
+        if deleted < batch_size:
+            break
+    if total:
+        log.info(
+            "retention.events_deleted",
+            count=total,
+            free_days=free_days,
+            pro_days=pro_days,
+            enterprise_days=enterprise_days,
+        )
+    return total
+
+
+async def purge_old_audit_logs_by_plan(
+    sessions: async_sessionmaker[AsyncSession],
+    *,
+    now: datetime,
+    free_days: int,
+    pro_days: int,
+    enterprise_days: int,
+    batch_size: int,
+    max_batches: int = 1000,
+    should_stop: Callable[[], bool] | None = None,
+) -> int:
+    """Delete audit log entries exceeding each organisation's plan retention."""
+    total = 0
+    params = {
+        "free_cutoff": now - timedelta(days=free_days),
+        "pro_cutoff": now - timedelta(days=pro_days),
+        "enterprise_cutoff": now - timedelta(days=enterprise_days),
+        "batch_size": batch_size,
+    }
+    for _ in range(max_batches):
+        if should_stop is not None and should_stop():
+            break
+        async with sessions() as session:
+            result = cast(
+                CursorResult[Any],
+                await session.execute(_PURGE_AUDIT_LOGS_BY_PLAN, params),
+            )
+            await session.commit()
+            deleted = int(result.rowcount)
+        total += deleted
+        if deleted:
+            metrics.AUDIT_LOGS_PURGED.inc(deleted)
+        if deleted < batch_size:
+            break
+    if total:
+        log.info(
+            "retention.audit_logs_deleted",
+            count=total,
+            free_days=free_days,
+            pro_days=pro_days,
+            enterprise_days=enterprise_days,
+        )
+    return total
 
 
 async def purge_old_email_outbox(

@@ -25,6 +25,7 @@ from relay.domain.headers import InvalidCustomHeaderError, validate_custom_heade
 from relay.domain.matching import ENDPOINT_EVENT_PATTERN, EVENT_TYPE_PATTERN
 from relay.services import endpoints as endpoint_service
 from relay.services import events as event_service
+from relay.services import usage as usage_service
 from relay.services.endpoints import Actor as ServiceActor
 
 router = APIRouter(prefix="/endpoints", tags=["endpoints"])
@@ -126,9 +127,17 @@ async def create_endpoint(
     body: CreateEndpointRequest,
     context: EndpointWriteActorDep,
     session: SessionDep,
+    redis: RedisDep,
     settings: SettingsDep,
     box: SecretBoxDep,
 ) -> EndpointCreated:
+    limits = await usage_service.get_org_limits(session, context.org_id, settings, redis=redis)
+    await usage_service.check_endpoint_quota(
+        session,
+        org_id=context.org_id,
+        limits=limits,
+        enforce=settings.enforce_plan_quotas,
+    )
     endpoint, secret = await endpoint_service.create_endpoint(
         session,
         _actor(context),

@@ -1,7 +1,7 @@
 """Organisations the caller belongs to, and who else is in the current one."""
 
 import uuid
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from typing import Annotated
 
 from fastapi import APIRouter, BackgroundTasks, Request
@@ -15,15 +15,17 @@ from relay.api.deps import (
     EmailSenderDep,
     OrgDep,
     OwnerDep,
+    RedisDep,
     SessionDep,
     SettingsDep,
     utc_now,
 )
 from relay.db.models import Membership, User
-from relay.domain.enums import Role
+from relay.domain.enums import PlanTier, Role
 from relay.services import auth as auth_service
 from relay.services import members as member_service
 from relay.services import notifications
+from relay.services import usage as usage_service
 
 router = APIRouter(prefix="/orgs", tags=["organisations"])
 
@@ -42,6 +44,59 @@ async def list_my_organizations(user: CurrentUser, session: SessionDep) -> list[
         OrganizationOut(id=organization.id, name=organization.name, role=role)
         for organization, role in memberships
     ]
+
+
+class UsageLimitsOut(BaseModel):
+    monthly_events: int
+    max_endpoints: int
+    retention_days: int
+    audit_retention_days: int
+
+
+class UsageCountersOut(BaseModel):
+    events_ingested: int
+    deliveries_created: int
+    deliveries_succeeded: int
+    deliveries_failed: int
+    attempts_made: int
+    active_endpoints: int
+
+
+class MonthlyUsageOut(BaseModel):
+    plan: PlanTier
+    period_start: date
+    period_end: date
+    limits: UsageLimitsOut
+    usage: UsageCountersOut
+
+
+@router.get("/current/usage")
+async def get_usage(
+    context: OrgDep, session: SessionDep, redis: RedisDep, settings: SettingsDep
+) -> MonthlyUsageOut:
+    """Current billing period usage counters and active plan quotas."""
+    snapshot = await usage_service.get_monthly_usage(
+        session, redis, org_id=context.org_id, settings=settings, now=utc_now()
+    )
+    return MonthlyUsageOut(
+        plan=snapshot.plan,
+        period_start=snapshot.period_start,
+        period_end=snapshot.period_end,
+        limits=UsageLimitsOut(
+            monthly_events=snapshot.limits.monthly_events,
+            max_endpoints=snapshot.limits.max_endpoints,
+            retention_days=snapshot.limits.retention_days,
+            audit_retention_days=snapshot.limits.audit_retention_days,
+        ),
+        usage=UsageCountersOut(
+            events_ingested=snapshot.events_ingested,
+            deliveries_created=snapshot.deliveries_created,
+            deliveries_succeeded=snapshot.deliveries_succeeded,
+            deliveries_failed=snapshot.deliveries_failed,
+            attempts_made=snapshot.attempts_made,
+            active_endpoints=snapshot.active_endpoints,
+        ),
+    )
 
 
 @router.get("/current/members")

@@ -20,6 +20,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 
 from opentelemetry.trace import SpanKind, Status, StatusCode
+from redis.asyncio import Redis
 from redis.exceptions import RedisError
 from sqlalchemy import CursorResult, func, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -43,7 +44,7 @@ from relay.domain.ssrf import (
     UnresolvableHostError,
     resolve_and_check_all,
 )
-from relay.services import notifications
+from relay.services import notifications, usage
 from relay.services.endpoints import active_secrets
 from relay.worker.sender import Sender, SendResult, clean_text, mask_headers
 
@@ -121,6 +122,7 @@ class DeliveryProcessor:
         trusted_url_prefix: str | None = None,
         only_trusted: bool = False,
         publisher: LivePublisher | None = None,
+        redis: Redis | None = None,
         clock: Callable[[], datetime] = utc_now,
         auto_disable_hours: float = 72.0,
         auto_disable_max_failures: int = 0,
@@ -132,6 +134,7 @@ class DeliveryProcessor:
         self._trusted_url_prefix = trusted_url_prefix
         self._only_trusted = only_trusted
         self._publisher = publisher
+        self._redis = redis
         self._sessions = sessions
         self._sender = sender
         self._resolver = resolver
@@ -507,6 +510,19 @@ class DeliveryProcessor:
 
         if disabled_reason is not None:
             metrics.ENDPOINTS_AUTO_DISABLED.labels(reason=disabled_reason).inc()
+
+        succeeded_inc = 1 if (still_ours and delivery.status == DeliveryStatus.SUCCEEDED) else 0
+        failed_inc = 1 if (still_ours and delivery.status == DeliveryStatus.DEAD) else 0
+        if self._redis is not None:
+            await usage.record_usage(
+                self._redis,
+                None,
+                org_id=job.org_id,
+                at=now,
+                deliveries_succeeded=succeeded_inc,
+                deliveries_failed=failed_inc,
+                attempts_made=1,
+            )
 
         metrics.DELIVERY_ATTEMPTS.labels(result=result.error_kind or "success").inc()
         metrics.DELIVERY_DURATION.observe(result.duration_ms / 1000)

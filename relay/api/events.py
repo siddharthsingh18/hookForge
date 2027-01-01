@@ -28,6 +28,7 @@ from relay.core.config import Settings
 from relay.core.errors import AppError
 from relay.db.models import Event
 from relay.services import events as event_service
+from relay.services import usage as usage_service
 from relay.services.events import BatchEventInput
 
 router = APIRouter(prefix="/events", tags=["events"])
@@ -291,19 +292,51 @@ async def ingest_event(
         settings=settings,
         key_rate_limit_per_sec=context.rate_limit_per_sec,
     )
-    result = await event_service.create_event(
+    now = datetime.now(UTC)
+    limits = await usage_service.get_org_limits(session, context.org_id, settings, redis=redis)
+    reserved = await usage_service.check_and_reserve_monthly_event_quota(
+        redis,
         session,
         org_id=context.org_id,
-        event_type=event_in.type,
-        payload=event_in.payload if event_in.payload is not None else {},
-        raw_payload=event_in.raw_payload,
-        deliver_at=event_in.deliver_at,
-        idempotency_key=idempotency_key,
-        max_queued_deliveries=settings.max_queued_deliveries_per_org,
+        limits=limits,
+        count=1,
+        now=now,
+        enforce=settings.enforce_plan_quotas,
     )
+    try:
+        result = await event_service.create_event(
+            session,
+            org_id=context.org_id,
+            event_type=event_in.type,
+            payload=event_in.payload if event_in.payload is not None else {},
+            raw_payload=event_in.raw_payload,
+            deliver_at=event_in.deliver_at,
+            idempotency_key=idempotency_key,
+            max_queued_deliveries=settings.max_queued_deliveries_per_org,
+        )
+    except Exception:
+        await usage_service.release_monthly_event_quota(
+            redis, org_id=context.org_id, count=reserved, now=now
+        )
+        raise
+
     if result.replayed:
+        await usage_service.release_monthly_event_quota(
+            redis, org_id=context.org_id, count=reserved, now=now
+        )
         response.status_code = 200
         response.headers["Idempotent-Replayed"] = "true"
+    else:
+        buffered = await usage_service.record_usage(
+            redis,
+            session,
+            org_id=context.org_id,
+            at=result.event.created_at,
+            events_ingested=1,
+            deliveries_created=result.deliveries_created,
+        )
+        if not buffered:
+            await session.commit()
     return EventAccepted(
         id=result.event.id,
         type=result.event.type,
@@ -353,15 +386,33 @@ async def ingest_events_batch(
     )
 
     parsed_items = [_parse_batch_item(raw, idx, settings) for idx, raw in enumerate(envelope.items)]
-    outcomes = await event_service.create_events_batch(
+    candidate_count = sum(1 for item in parsed_items if isinstance(item, BatchEventInput))
+    now = datetime.now(UTC)
+    limits = await usage_service.get_org_limits(session, context.org_id, settings, redis=redis)
+    reserved = await usage_service.check_and_reserve_monthly_event_quota(
+        redis,
         session,
         org_id=context.org_id,
-        items=parsed_items,
-        max_queued_deliveries=settings.max_queued_deliveries_per_org,
+        limits=limits,
+        count=candidate_count,
+        now=now,
+        enforce=settings.enforce_plan_quotas,
     )
+    try:
+        outcomes = await event_service.create_events_batch(
+            session,
+            org_id=context.org_id,
+            items=parsed_items,
+            max_queued_deliveries=settings.max_queued_deliveries_per_org,
+        )
+    except Exception:
+        await usage_service.release_monthly_event_quota(
+            redis, org_id=context.org_id, count=reserved, now=now
+        )
+        raise
 
     results: list[BatchItemResult] = []
-    created = replayed = failed = 0
+    created = replayed = failed = deliveries_created_total = 0
     for idx, outcome in enumerate(outcomes):
         if outcome.error is not None:
             failed += 1
@@ -394,9 +445,26 @@ async def ingest_events_batch(
             )
         else:
             created += 1
+            deliveries_created_total += res.deliveries_created
             results.append(
                 BatchItemResult(index=idx, status_code=201, outcome="created", event=accepted)
             )
+
+    if reserved > created:
+        await usage_service.release_monthly_event_quota(
+            redis, org_id=context.org_id, count=reserved - created, now=now
+        )
+    if created > 0:
+        buffered = await usage_service.record_usage(
+            redis,
+            session,
+            org_id=context.org_id,
+            at=now,
+            events_ingested=created,
+            deliveries_created=deliveries_created_total,
+        )
+        if not buffered:
+            await session.commit()
 
     return BatchEventsResponse(created=created, replayed=replayed, failed=failed, results=results)
 
