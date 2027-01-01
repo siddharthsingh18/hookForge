@@ -2,10 +2,10 @@
 
 import uuid
 from dataclasses import dataclass
-from datetime import datetime
-from typing import Any, cast
+from datetime import datetime, timedelta
+from typing import Any
 
-from sqlalchemy import CursorResult, Select, select, update
+from sqlalchemy import Select, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from relay.core.errors import AppError
@@ -139,6 +139,25 @@ async def replay_delivery(
     return replayed
 
 
+_BULK_REPLAY_CHUNK = text(
+    """
+    UPDATE deliveries AS d
+    SET status = 'pending',
+        attempts = 0,
+        next_attempt_at = v.next_at,
+        locked_until = NULL,
+        locked_by = NULL,
+        last_error = NULL,
+        updated_at = :now
+    FROM (
+        SELECT unnest(CAST(:ids AS uuid[])) AS id,
+               unnest(CAST(:next_ats AS timestamptz[])) AS next_at
+    ) AS v
+    WHERE d.id = v.id
+    """
+)
+
+
 async def replay_matching(
     session: AsyncSession,
     *,
@@ -146,20 +165,56 @@ async def replay_matching(
     filters: DeliveryFilter,
     actor_user_id: uuid.UUID,
     now: datetime,
+    chunk_size: int = 500,
+    stagger_per_second: int = 50,
 ) -> int:
-    """Replay every dead (or succeeded) delivery matching ``filters``."""
+    """Replay every dead (or succeeded) delivery matching ``filters`` in chunks.
+
+    Commits each chunk separately to bound lock duration and staggers
+    ``next_attempt_at`` per endpoint to avoid a thundering herd.
+    """
     if filters.status not in REPLAYABLE:
         raise AppError(
             422, "invalid_replay_status", "Bulk replay needs status 'dead' or 'succeeded'."
         )
-    result = cast(
-        CursorResult[Any],
+
+    total = 0
+    per_endpoint_offset: dict[uuid.UUID, int] = {}
+    base_rate = max(stagger_per_second, 1)
+
+    while True:
+        rows = (
+            await session.execute(
+                select(Delivery.id, Delivery.endpoint_id, Endpoint.rate_limit_per_sec)
+                .join(Endpoint, Endpoint.id == Delivery.endpoint_id)
+                .where(*_conditions(org_id, filters))
+                .order_by(Delivery.created_at, Delivery.id)
+                .limit(chunk_size)
+                .with_for_update(of=Delivery, skip_locked=True)
+            )
+        ).all()
+        if not rows:
+            break
+
+        ids: list[uuid.UUID] = []
+        next_ats: list[datetime] = []
+        for delivery_id, endpoint_id, endpoint_rate in rows:
+            offset = per_endpoint_offset.get(endpoint_id, 0)
+            per_endpoint_offset[endpoint_id] = offset + 1
+            effective_rate = min(base_rate, endpoint_rate) if endpoint_rate else base_rate
+            ids.append(delivery_id)
+            next_ats.append(now + timedelta(seconds=offset / effective_rate))
+
         await session.execute(
-            update(Delivery).where(*_conditions(org_id, filters)).values(**_requeue(now))
-        ),
-    )
-    count = int(result.rowcount)
-    if count:
+            _BULK_REPLAY_CHUNK,
+            {"ids": ids, "next_ats": next_ats, "now": now},
+        )
+        await session.commit()
+        total += len(rows)
+        if len(rows) < chunk_size:
+            break
+
+    if total:
         audit.record(
             session,
             org_id=org_id,
@@ -168,11 +223,11 @@ async def replay_matching(
             target_type="delivery",
             target_id="bulk",
             details={
-                "count": count,
+                "count": total,
                 "status": filters.status,
                 "endpoint_id": str(filters.endpoint_id) if filters.endpoint_id else None,
                 "event_type": filters.event_type,
             },
         )
-    await session.commit()
-    return count
+        await session.commit()
+    return total

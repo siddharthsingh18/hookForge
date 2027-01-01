@@ -110,6 +110,10 @@ class Settings(BaseSettings):
     max_queued_deliveries_per_org: int = Field(default=100_000, ge=0)
     max_batch_events: int = Field(default=100, ge=1, le=500)
 
+    # Bulk replay pacing
+    replay_chunk_size: int = Field(default=500, ge=1, le=5000)
+    replay_stagger_per_second: int = Field(default=50, ge=1, le=5000)
+
     # API key auth cache
     api_key_cache_ttl_seconds: int = Field(default=60, ge=0, le=3600)
     api_key_last_used_flush_interval_seconds: float = Field(default=30.0, gt=0, le=3600)

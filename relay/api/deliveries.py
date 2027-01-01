@@ -7,7 +7,7 @@ from typing import Annotated, Any
 from fastapi import APIRouter, Query
 from pydantic import BaseModel, ConfigDict, Field
 
-from relay.api.deps import EditorDep, OrgDep, SessionDep, utc_now
+from relay.api.deps import EditorDep, OrgDep, SessionDep, SettingsDep, utc_now
 from relay.api.endpoints import EventType
 from relay.api.pagination import DEFAULT_PAGE_SIZE, MAX_PAGE_SIZE, Page, encode_cursor, newest_first
 from relay.db.models import Delivery
@@ -117,7 +117,7 @@ async def list_deliveries(
 # Declared before /{delivery_id} routes so "replay" is not read as an id.
 @router.post("/replay")
 async def replay_matching(
-    body: BulkReplayRequest, context: EditorDep, session: SessionDep
+    body: BulkReplayRequest, context: EditorDep, session: SessionDep, settings: SettingsDep
 ) -> BulkReplayResult:
     """Replay every delivery matching the filter (by default, everything dead)."""
     count = await delivery_service.replay_matching(
@@ -128,6 +128,8 @@ async def replay_matching(
         ),
         actor_user_id=context.user.id,
         now=utc_now(),
+        chunk_size=settings.replay_chunk_size,
+        stagger_per_second=settings.replay_stagger_per_second,
     )
     return BulkReplayResult(replayed=count)
 
