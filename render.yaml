@@ -35,12 +35,20 @@ services:
         value: /tmp/relay-prom-api
       - key: RELAY_METRICS_INCLUDE_QUEUE_GAUGES
         value: "false"
+      - key: RELAY_METRICS_AUTH_TOKEN   # >= 16 random chars when scraping production /metrics
+        sync: false
+      - key: RELAY_METRICS_ALLOW_CIDRS  # e.g. ["10.0.0.0/8"] (no catch-all /0)
+        sync: false
       - key: RELAY_ALLOWED_ORIGINS
         value: '["https://relay-3y3s.onrender.com"]'
       - key: RELAY_TRUSTED_PROXY_CIDRS
         value: '["127.0.0.1/32","::1/128"]'
       - key: RELAY_RECEIVER_BASE_URL
         value: https://relay-3y3s.onrender.com
+      - key: RELAY_FRONTEND_BASE_URL
+        value: https://relay-3y3s.onrender.com
+      - key: RELAY_EMAIL_TRANSPORT      # change to smtp with RELAY_EMAIL_SMTP_* secrets once ready
+        value: log
       - key: RELAY_DELIVERY_ONLY_TO_RECEIVER
         value: "false"
       - key: RELAY_LOG_JSON
@@ -70,10 +78,18 @@ services:
         value: "5"
       - key: RELAY_WORKER_METRICS_PORT
         value: "0"
+      - key: RELAY_METRICS_AUTH_TOKEN   # shared scraper token if worker metrics port enabled
+        sync: false
+      - key: RELAY_METRICS_ALLOW_CIDRS
+        sync: false
       - key: RELAY_WORKER_CONCURRENCY
         value: "20"
       - key: RELAY_RECEIVER_BASE_URL
         value: https://relay-3y3s.onrender.com
+      - key: RELAY_FRONTEND_BASE_URL
+        value: https://relay-3y3s.onrender.com
+      - key: RELAY_EMAIL_TRANSPORT
+        value: log
       - key: RELAY_DELIVERY_ONLY_TO_RECEIVER
         value: "false"
       - key: RELAY_LOG_JSON
@@ -103,5 +119,9 @@ services:
         value: "2"
       - key: RELAY_COLLECTOR_PORT
         value: "9101"
+      - key: RELAY_METRICS_AUTH_TOKEN
+        sync: false
+      - key: RELAY_METRICS_ALLOW_CIDRS
+        sync: false
       - key: RELAY_LOG_JSON
         value: "true"

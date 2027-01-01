@@ -7,7 +7,7 @@ Relay dispatches account verification emails, password resets, organization invi
 
 ## 1. SMTP configuration
 
-By default, `RELAY_EMAIL_TRANSPORT` uses `memory` in `test` and `log` in `development`/`production` (which logs sanitized dispatch metadata without tokens). Set `RELAY_EMAIL_TRANSPORT=smtp` once your mail provider credentials and DNS records are ready.
+By default, `RELAY_EMAIL_TRANSPORT` uses `memory` in `test` and `log` in `development`/`production` (which logs sanitized dispatch metadata without tokens). Both `relay-api` (synchronous verification/reset/outbox triggers) and `relay-worker` (`EmailOutboxWorker`) read the same `RELAY_EMAIL_*` settings (`render.yaml` ships with `RELAY_EMAIL_TRANSPORT=log` and `RELAY_FRONTEND_BASE_URL` pre-set so deployments boot cleanly until SMTP is wired). Set `RELAY_EMAIL_TRANSPORT=smtp` on **both** `relay-api` and `relay-worker` once your mail provider credentials and DNS records are ready.
 
 ```bash
 # Required when RELAY_EMAIL_TRANSPORT=smtp

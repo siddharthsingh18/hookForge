@@ -41,9 +41,11 @@ This runbook documents production rollout, pre-deploy migrations (guarded by a P
      ```
 5. **Edge security headers & CSP rollout (`deploy/render/Caddyfile`, `frontend/Caddyfile`):**
    - Both edge proxies set `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, and `Referrer-Policy: strict-origin-when-cross-origin` (`deploy/render/Caddyfile` also sets `Strict-Transport-Security: max-age=31536000; includeSubDomains`).
-   - `Content-Security-Policy-Report-Only` is active with `script-src 'self'`, `object-src 'none'`, `frame-ancestors 'none'`, `connect-src 'self'`, `img-src 'self' data:`, and `style-src 'self' 'unsafe-inline'` (required until dynamic JSX `style={{}}` attributes in chart/table layout components are moved to CSS custom properties/classes).
-   - **Enforcing CSP:** Once staging/production telemetry shows zero unexpected violation reports across all workflows (verified zero violations in Playwright `e2e/csp-headers.spec.ts`), rename `Content-Security-Policy-Report-Only` to `Content-Security-Policy`.
-6. **Encryption key rotation (optional zero-downtime rollout):**
+   - `Content-Security-Policy-Report-Only` is configured strictly without `'unsafe-inline'` (`default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self'; manifest-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'`). React `style={{...}}` DOM updates stay allowed under `style-src 'self'`, and Chromium E2E ([csp-headers.spec.ts](../../frontend/e2e/csp-headers.spec.ts)) verified **0 violations** across all routes in both Report-Only and enforced mode before final promotion.
+   - **Enforcing CSP:** Once approved after reviewing staging/E2E violation results, rename `Content-Security-Policy-Report-Only` to `Content-Security-Policy` in both Caddyfiles.
+6. **Alertmanager routing & inhibition (`infra/observability/alertmanager/alertmanager.yml`):**
+   - Local Compose runs `prom/alertmanager:v0.28.1` (`:9093`), receiving alerts from Prometheus with grouping by `(alertname, severity, job)`, severity routing (`severity="page"` -> `pager-oncall`, `severity="notify"` -> `team-ops-chat`, fallback -> `default-notifications`), and inhibition rules so `RelayTargetDown` and `RelayCollectorDown` suppress downstream `RelayCollectorScrapeErrors` noise. Replace the `*.example.invalid` placeholder webhooks with encrypted secret URLs outside Git.
+7. **Encryption key rotation (optional zero-downtime rollout):**
    - Step A: Deploy new key ring in `RELAY_ENCRYPTION_KEYS` keeping existing primary ID, or deploy readers first with old primary + new decrypt keys.
    - Step B: Switch `RELAY_ENCRYPTION_PRIMARY_KEY_ID` to the new key ID.
    - Step C: Re-encrypt existing `endpoint_secrets` and `users.mfa_secret_encrypted` in resumable keyset batches:
