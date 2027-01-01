@@ -111,6 +111,21 @@ class Settings(BaseSettings):
     # How often the worker runs its housekeeping (retention, demo reset).
     maintenance_interval_seconds: float = Field(default=300, gt=0, le=86_400)
 
+    # Transactional email (verification, password reset, alerts, invitations)
+    email_transport: Literal["memory", "log", "smtp"] | None = None
+    email_from: str = "noreply@relay.local"
+    email_smtp_host: str | None = None
+    email_smtp_port: int = Field(default=587, ge=1, le=65535)
+    email_smtp_username: str | None = None
+    email_smtp_password: SecretStr | None = None
+    email_smtp_use_tls: bool = True
+    email_smtp_timeout_seconds: float = Field(default=10.0, gt=0, le=60)
+    frontend_base_url: str = "http://localhost:8080"
+    email_verification_ttl_hours: int = Field(default=24, ge=1, le=168)
+    password_reset_ttl_minutes: int = Field(default=60, ge=5, le=1440)
+    mfa_challenge_ttl_seconds: int = Field(default=300, ge=60, le=900)
+    require_verified_email: bool = False
+
     # Demo data (python -m relay.seed). The demo account's password is meant to
     # be shared with visitors, so it is not a secret; change it all the same.
     demo_organization_name: str = Field(default="Relay Demo", min_length=1, max_length=200)
@@ -212,6 +227,14 @@ class Settings(BaseSettings):
     def metrics_allow_networks(self) -> tuple[IPNetwork, ...]:
         return tuple(ipaddress.ip_network(cidr, strict=False) for cidr in self.metrics_allow_cidrs)
 
+    @property
+    def effective_email_transport(self) -> Literal["memory", "log", "smtp"]:
+        if self.email_transport is not None:
+            return self.email_transport
+        if self.environment == "test":
+            return "memory"
+        return "log"
+
     @field_validator("allowed_origins")
     @classmethod
     def _reject_wildcard_origin(cls, value: list[str]) -> list[str]:
@@ -310,6 +333,8 @@ class Settings(BaseSettings):
                 "RELAY_WORKER_LOCK_SECONDS must be more than twice the delivery timeout, "
                 "or a slow delivery could be claimed by a second worker"
             )
+        if self.effective_email_transport == "smtp" and not self.email_smtp_host:
+            raise ValueError("RELAY_EMAIL_SMTP_HOST must be set when RELAY_EMAIL_TRANSPORT=smtp")
         return self
 
 

@@ -25,10 +25,12 @@ from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 from relay.core import security
 from relay.core.config import Settings
 from relay.core.crypto import SecretBox
+from relay.core.email import EmailSender
 from relay.core.errors import AppError
 from relay.db.models import Membership, User
 from relay.domain.enums import Role
 from relay.services import api_keys as api_key_service
+from relay.services import auth as auth_service
 
 ACCESS_COOKIE = "relay_access"
 REFRESH_COOKIE = "relay_refresh"
@@ -58,6 +60,10 @@ def get_secret_box(request: Request) -> SecretBox:
     return cast(SecretBox, request.app.state.secret_box)
 
 
+def get_email_sender(request: Request) -> EmailSender:
+    return cast(EmailSender, request.app.state.email_sender)
+
+
 def utc_now() -> datetime:
     return datetime.now(UTC)
 
@@ -66,6 +72,7 @@ SessionDep = Annotated[AsyncSession, Depends(get_session)]
 SettingsDep = Annotated[Settings, Depends(get_settings)]
 RedisDep = Annotated[Redis, Depends(get_redis)]
 SecretBoxDep = Annotated[SecretBox, Depends(get_secret_box)]
+EmailSenderDep = Annotated[EmailSender, Depends(get_email_sender)]
 
 
 # ------------------------------------------------------------------------- CSRF
@@ -95,7 +102,16 @@ def _bearer_token(request: Request) -> str | None:
     return value.strip() if scheme.lower() == "bearer" and value.strip() else None
 
 
-async def current_user(request: Request, session: SessionDep, settings: SettingsDep) -> User:
+def extract_access_token(request: Request) -> str | None:
+    token = _bearer_token(request)
+    if token is not None:
+        return token
+    return request.cookies.get(ACCESS_COOKIE)
+
+
+async def current_user(
+    request: Request, session: SessionDep, redis: RedisDep, settings: SettingsDep
+) -> User:
     token = _bearer_token(request)
     if token is None:
         token = request.cookies.get(ACCESS_COOKIE)
@@ -105,11 +121,13 @@ async def current_user(request: Request, session: SessionDep, settings: Settings
         raise _unauthenticated()
 
     try:
-        user_id = security.decode_access_token(token, secret=settings.jwt_secret.get_secret_value())
+        claims = security.decode_access_token_claims(
+            token, secret=settings.jwt_secret.get_secret_value()
+        )
     except security.InvalidTokenError as exc:
         raise _unauthenticated() from exc
 
-    user = await session.get(User, user_id)
+    user = await auth_service.verify_active_session_user(session, claims, redis=redis)
     if user is None:
         raise _unauthenticated()
     return user

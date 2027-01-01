@@ -25,6 +25,7 @@ from relay.api import (
     stream,
 )
 from relay.core.config import Settings, get_settings
+from relay.core.email import EmailSender, build_email_sender
 from relay.core.errors import register_exception_handlers
 from relay.core.logging import configure_logging, get_logger
 from relay.core.middleware import RequestContextMiddleware, TrustedProxyMiddleware
@@ -36,11 +37,14 @@ from relay.services import api_keys as api_key_service
 log = get_logger("relay.api")
 
 
-def create_app(settings: Settings | None = None) -> FastAPI:
+def create_app(
+    settings: Settings | None = None, *, email_sender: EmailSender | None = None
+) -> FastAPI:
     settings = settings or get_settings()
     configure_logging(settings.log_level, json=settings.log_json)
     # Built before startup so a bad key stops the process immediately.
     secret_box = settings.build_secret_box()
+    sender = email_sender or build_email_sender(settings)
     tracer_provider = configure_tracing(settings, "relay-api")
 
     @asynccontextmanager
@@ -50,6 +54,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         redis = create_redis(settings)
         app.state.settings = settings
         app.state.secret_box = secret_box
+        app.state.email_sender = sender
         app.state.engine = engine
         app.state.session_factory = create_session_factory(engine)
         app.state.redis = redis

@@ -13,9 +13,12 @@ so every token in that family is revoked and the user must log in again.
 import asyncio
 import uuid
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 
+from redis.asyncio import Redis
+from redis.exceptions import RedisError
 from sqlalchemy import select, update
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -23,7 +26,8 @@ from relay.core import security
 from relay.core.config import Settings
 from relay.core.errors import AppError
 from relay.core.logging import get_logger
-from relay.db.models import Membership, Organization, RefreshToken, User
+from relay.core.security import AccessClaims
+from relay.db.models import Membership, Organization, RefreshToken, RevokedAccessToken, User
 from relay.domain.enums import Role
 from relay.services import audit
 
@@ -38,6 +42,14 @@ class SessionTokens:
 
 def normalize_email(email: str) -> str:
     return email.strip().lower()
+
+
+def _jti_revoked_key(jti: uuid.UUID) -> str:
+    return f"auth:revoked:jti:{jti}"
+
+
+def _family_revoked_key(family_id: uuid.UUID) -> str:
+    return f"auth:revoked:family:{family_id}"
 
 
 def _invalid_credentials() -> AppError:
@@ -95,7 +107,7 @@ async def authenticate(session: AsyncSession, *, email: str, password: str) -> U
 
 def _issue(
     session: AsyncSession,
-    user_id: uuid.UUID,
+    user: User,
     family_id: uuid.UUID,
     settings: Settings,
     now: datetime,
@@ -103,17 +115,19 @@ def _issue(
     refresh_token, token_hash = security.new_refresh_token()
     session.add(
         RefreshToken(
-            user_id=user_id,
+            user_id=user.id,
             family_id=family_id,
             token_hash=token_hash,
             expires_at=now + timedelta(days=settings.refresh_token_ttl_days),
         )
     )
     access_token = security.create_access_token(
-        user_id,
+        user.id,
         secret=settings.jwt_secret.get_secret_value(),
         ttl=timedelta(seconds=settings.access_token_ttl_seconds),
         now=now,
+        family_id=family_id,
+        token_version=user.token_version,
     )
     return SessionTokens(access_token, refresh_token)
 
@@ -121,13 +135,18 @@ def _issue(
 async def start_session(
     session: AsyncSession, user: User, settings: Settings, *, now: datetime
 ) -> SessionTokens:
-    tokens = _issue(session, user.id, uuid.uuid4(), settings, now)
+    tokens = _issue(session, user, uuid.uuid4(), settings, now)
     await session.commit()
     return tokens
 
 
 async def rotate_session(
-    session: AsyncSession, refresh_token: str, settings: Settings, *, now: datetime
+    session: AsyncSession,
+    refresh_token: str,
+    settings: Settings,
+    *,
+    now: datetime,
+    redis: Redis | None = None,
 ) -> tuple[User, SessionTokens]:
     """Exchange a refresh token for a new pair. Each token works exactly once."""
     token_hash = security.hash_token(refresh_token)
@@ -153,7 +172,13 @@ async def rotate_session(
             select(RefreshToken).where(RefreshToken.token_hash == token_hash)
         )
         if existing is not None and existing.used_at is not None and existing.revoked_at is None:
-            await _revoke_family(session, existing.family_id, now)
+            await _revoke_family(
+                session,
+                existing.family_id,
+                now,
+                redis=redis,
+                access_ttl_seconds=settings.access_token_ttl_seconds,
+            )
             await session.commit()
             log.warning(
                 "auth.refresh_token_reuse",
@@ -165,28 +190,189 @@ async def rotate_session(
     user = await session.get(User, claimed.user_id)
     if user is None:
         raise _invalid_session()
-    tokens = _issue(session, user.id, claimed.family_id, settings, now)
+    tokens = _issue(session, user, claimed.family_id, settings, now)
     await session.commit()
     return user, tokens
 
 
-async def end_session(session: AsyncSession, refresh_token: str | None, *, now: datetime) -> None:
-    """Log out: revoke every refresh token in this session's family."""
-    if not refresh_token:
+async def verify_active_session_user(
+    session: AsyncSession, claims: AccessClaims, *, redis: Redis | None = None
+) -> User | None:
+    """Return the user if the access token's ``jti``, family and version are active."""
+    if redis is not None and (claims.jti is not None or claims.family_id is not None):
+        try:
+            async with redis.pipeline(transaction=False) as pipe:
+                if claims.jti is not None:
+                    pipe.exists(_jti_revoked_key(claims.jti))
+                if claims.family_id is not None:
+                    pipe.exists(_family_revoked_key(claims.family_id))
+                results = await pipe.execute()
+            if any(results):
+                return None
+        except RedisError as exc:
+            log.warning("auth.redis_revocation_check_failed", error=type(exc).__name__)
+
+    user = await session.get(User, claims.user_id)
+    if user is None:
+        return None
+
+    if claims.token_version is not None:
+        if claims.token_version != user.token_version:
+            return None
+    elif user.token_version > 1:
+        return None
+
+    if (
+        claims.jti is not None
+        and await session.scalar(
+            select(RevokedAccessToken.jti).where(RevokedAccessToken.jti == claims.jti)
+        )
+        is not None
+    ):
+        return None
+
+    if (
+        claims.family_id is not None
+        and await session.scalar(
+            select(RefreshToken.id)
+            .where(
+                RefreshToken.family_id == claims.family_id,
+                RefreshToken.revoked_at.is_not(None),
+            )
+            .limit(1)
+        )
+        is not None
+    ):
+        return None
+
+    return user
+
+
+async def _mark_access_revoked_in_redis(
+    redis: Redis | None,
+    *,
+    jti: uuid.UUID | None,
+    family_id: uuid.UUID | None,
+    jti_ttl_seconds: int,
+    family_ttl_seconds: int,
+) -> None:
+    if redis is None or (jti is None and family_id is None):
         return
-    existing = await session.scalar(
-        select(RefreshToken).where(RefreshToken.token_hash == security.hash_token(refresh_token))
-    )
-    if existing is not None:
-        await _revoke_family(session, existing.family_id, now)
+    try:
+        async with redis.pipeline(transaction=True) as pipe:
+            if jti is not None:
+                pipe.set(_jti_revoked_key(jti), "1", ex=max(1, jti_ttl_seconds))
+            if family_id is not None:
+                pipe.set(_family_revoked_key(family_id), "1", ex=max(1, family_ttl_seconds))
+            await pipe.execute()
+    except RedisError as exc:
+        log.warning("auth.redis_revocation_write_failed", error=type(exc).__name__)
+
+
+async def end_session(
+    session: AsyncSession,
+    refresh_token: str | None,
+    *,
+    now: datetime,
+    access_token: str | None = None,
+    settings: Settings | None = None,
+    redis: Redis | None = None,
+) -> None:
+    """Log out: revoke the session family and immediately blacklist the access token."""
+    family_ids: set[uuid.UUID] = set()
+    access_ttl = settings.access_token_ttl_seconds if settings is not None else 900
+
+    if refresh_token:
+        existing = await session.scalar(
+            select(RefreshToken).where(
+                RefreshToken.token_hash == security.hash_token(refresh_token)
+            )
+        )
+        if existing is not None:
+            family_ids.add(existing.family_id)
+
+    jti: uuid.UUID | None = None
+    jti_expires_at = now + timedelta(seconds=access_ttl)
+    if access_token and settings is not None:
+        try:
+            claims = security.decode_access_token_claims(
+                access_token, secret=settings.jwt_secret.get_secret_value()
+            )
+            jti = claims.jti
+            jti_expires_at = claims.expires_at
+            if claims.family_id is not None:
+                family_ids.add(claims.family_id)
+        except security.InvalidTokenError:
+            pass
+
+    if jti is not None:
+        await session.execute(
+            pg_insert(RevokedAccessToken)
+            .values(jti=jti, expires_at=max(jti_expires_at, now))
+            .on_conflict_do_nothing(index_elements=[RevokedAccessToken.jti])
+        )
+    for family_id in family_ids:
+        await _revoke_family(
+            session,
+            family_id,
+            now,
+            redis=redis,
+            access_ttl_seconds=access_ttl,
+        )
+    if jti is not None or family_ids:
         await session.commit()
 
+    jti_ttl = int((max(jti_expires_at, now) - datetime.now(UTC)).total_seconds())
+    await _mark_access_revoked_in_redis(
+        redis,
+        jti=jti,
+        family_id=next(iter(family_ids), None) if len(family_ids) == 1 else None,
+        jti_ttl_seconds=jti_ttl,
+        family_ttl_seconds=access_ttl,
+    )
+    if len(family_ids) > 1:
+        for fid in family_ids:
+            await _mark_access_revoked_in_redis(
+                redis,
+                jti=None,
+                family_id=fid,
+                jti_ttl_seconds=1,
+                family_ttl_seconds=access_ttl,
+            )
 
-async def _revoke_family(session: AsyncSession, family_id: uuid.UUID, now: datetime) -> None:
+
+async def revoke_all_sessions(session: AsyncSession, *, user_id: uuid.UUID, now: datetime) -> None:
+    """Immediately revoke every access and refresh token held by ``user_id``."""
+    await session.execute(
+        update(User).where(User.id == user_id).values(token_version=User.token_version + 1)
+    )
+    await session.execute(
+        update(RefreshToken)
+        .where(RefreshToken.user_id == user_id, RefreshToken.revoked_at.is_(None))
+        .values(revoked_at=now)
+    )
+    await session.commit()
+
+
+async def _revoke_family(
+    session: AsyncSession,
+    family_id: uuid.UUID,
+    now: datetime,
+    *,
+    redis: Redis | None = None,
+    access_ttl_seconds: int = 900,
+) -> None:
     await session.execute(
         update(RefreshToken)
         .where(RefreshToken.family_id == family_id, RefreshToken.revoked_at.is_(None))
         .values(revoked_at=now)
+    )
+    await _mark_access_revoked_in_redis(
+        redis,
+        jti=None,
+        family_id=family_id,
+        jti_ttl_seconds=1,
+        family_ttl_seconds=access_ttl_seconds,
     )
 
 

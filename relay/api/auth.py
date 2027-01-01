@@ -20,6 +20,7 @@ from relay.api.deps import (
     RedisDep,
     SessionDep,
     SettingsDep,
+    extract_access_token,
     utc_now,
     verify_origin,
 )
@@ -190,14 +191,18 @@ async def login(
 
 @router.post("/refresh")
 async def refresh(
-    request: Request, response: Response, session: SessionDep, settings: SettingsDep
+    request: Request,
+    response: Response,
+    session: SessionDep,
+    redis: RedisDep,
+    settings: SettingsDep,
 ) -> SessionOut:
     """Swap the refresh cookie for a fresh pair of tokens."""
     refresh_token = request.cookies.get(REFRESH_COOKIE)
     if not refresh_token:
         raise AppError(401, "invalid_session", "Your session has ended. Please log in again.")
     user, tokens = await auth_service.rotate_session(
-        session, refresh_token, settings, now=utc_now()
+        session, refresh_token, settings, now=utc_now(), redis=redis
     )
     _set_session_cookies(response, tokens, settings)
     return await _session_out(session, user)
@@ -205,9 +210,32 @@ async def refresh(
 
 @router.post("/logout", status_code=204)
 async def logout(
-    request: Request, response: Response, session: SessionDep, settings: SettingsDep
+    request: Request,
+    response: Response,
+    session: SessionDep,
+    redis: RedisDep,
+    settings: SettingsDep,
 ) -> None:
-    await auth_service.end_session(session, request.cookies.get(REFRESH_COOKIE), now=utc_now())
+    await auth_service.end_session(
+        session,
+        request.cookies.get(REFRESH_COOKIE),
+        now=utc_now(),
+        access_token=extract_access_token(request),
+        settings=settings,
+        redis=redis,
+    )
+    _clear_session_cookies(response, settings)
+
+
+@router.post("/logout-all", status_code=204)
+async def logout_all(
+    user: CurrentUser,
+    response: Response,
+    session: SessionDep,
+    settings: SettingsDep,
+) -> None:
+    """Invalidate every active session and access token for the current user."""
+    await auth_service.revoke_all_sessions(session, user_id=user.id, now=utc_now())
     _clear_session_cookies(response, settings)
 
 
