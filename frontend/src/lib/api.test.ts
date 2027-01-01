@@ -176,13 +176,12 @@ describe("apiResult and downloadFile", () => {
 
   it("attaches X-Org-ID and triggers a Blob download", async () => {
     setCurrentOrgId("org-7");
+    const prevCreate = URL.createObjectURL;
+    const prevRevoke = URL.revokeObjectURL;
     const createObjectUrl = vi.fn(() => "blob:test-url");
     const revokeObjectUrl = vi.fn();
-    vi.stubGlobal("URL", {
-      ...URL,
-      createObjectURL: createObjectUrl,
-      revokeObjectURL: revokeObjectUrl,
-    });
+    URL.createObjectURL = createObjectUrl;
+    URL.revokeObjectURL = revokeObjectUrl;
     const anchorClick = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
     const fetchMock = vi.fn(
       async () =>
@@ -204,6 +203,8 @@ describe("apiResult and downloadFile", () => {
       expect(anchorClick).toHaveBeenCalledTimes(1);
     } finally {
       anchorClick.mockRestore();
+      URL.createObjectURL = prevCreate;
+      URL.revokeObjectURL = prevRevoke;
     }
 
     expect(fetchMock).toHaveBeenCalledTimes(1);
