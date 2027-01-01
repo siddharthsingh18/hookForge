@@ -46,8 +46,10 @@ RELAY_TEST_REDIS_URL=redis://localhost:6380/15 python -m tests.load.benchmark
 
 # k6 single-event or batch-event load test against Docker Compose stack
 docker compose up --build --wait
-docker run --rm --network relay_default -v "$PWD/tests/load:/scripts" \
-  grafana/k6:2.3.0 run -e BASE_URL=http://api:8000 -e VUS=20 -e DURATION=30s /scripts/ingest.js
-docker run --rm --network relay_default -v "$PWD/tests/load:/scripts" \
-  grafana/k6:2.3.0 run -e BASE_URL=http://api:8000 -e VUS=20 -e DURATION=30s /scripts/batch_ingest.js
+docker run --rm --network relay_default -v "$PWD/tests/load:/scripts:ro" \
+  grafana/k6:latest run -e API_URL=http://api:8000 -e RATE=150 -e VUS=10 -e DURATION=30s /scripts/ingest.js
+docker run --rm --network relay_default -v "$PWD/tests/load:/scripts:ro" \
+  grafana/k6:latest run -e API_URL=http://api:8000 -e RATE=4 -e BATCH_SIZE=50 -e VUS=10 -e DURATION=30s /scripts/batch_ingest.js
 ```
+
+For separate API, worker, database, and external TLS receiver hosts—and recorded hardware/config/latency templates—see [runbooks/multi-host-load-testing.md](runbooks/multi-host-load-testing.md).
