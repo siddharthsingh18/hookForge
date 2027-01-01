@@ -24,7 +24,6 @@ from relay.api import (
     stream,
 )
 from relay.core.config import Settings, get_settings
-from relay.core.crypto import SecretBox
 from relay.core.errors import register_exception_handlers
 from relay.core.logging import configure_logging, get_logger
 from relay.core.middleware import RequestContextMiddleware
@@ -40,7 +39,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     settings = settings or get_settings()
     configure_logging(settings.log_level, json=settings.log_json)
     # Built before startup so a bad key stops the process immediately.
-    secret_box = SecretBox(settings.encryption_key.get_secret_value())
+    secret_box = settings.build_secret_box()
     tracer_provider = configure_tracing(settings, "relay-api")
 
     @asynccontextmanager

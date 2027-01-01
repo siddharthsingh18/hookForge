@@ -52,3 +52,31 @@ def test_the_lease_must_outlast_the_delivery_timeout(monkeypatch: pytest.MonkeyP
 
     with pytest.raises(ValidationError, match="RELAY_WORKER_LOCK_SECONDS"):
         Settings(_env_file=None)
+
+
+def test_keyring_settings_build_secret_box_and_reject_dev_key_in_production() -> None:
+    import base64
+
+    from relay.core.config import DEV_ENCRYPTION_KEY
+
+    k1 = base64.b64encode(b"a" * 32).decode()
+    k2 = base64.b64encode(b"b" * 32).decode()
+
+    settings = Settings.model_validate(
+        {
+            "environment": "production",
+            "jwt_secret": "x" * 40,
+            "encryption_primary_key_id": "k2",
+            "encryption_keys": {"k1": k1, "k2": k2},
+        }
+    )
+    box = settings.build_secret_box()
+    token = box.encrypt("secret", context="ep-1")
+    assert token.startswith("v2:k2:")
+    # Dev key should NOT be trusted when k1+k2 ring is explicitly configured.
+    legacy_dev_token = Settings.model_validate({}).build_secret_box().encrypt("s", context="ep-1")
+    assert DEV_ENCRYPTION_KEY not in (settings.parsed_encryption_keys() or {}).values()
+    from relay.core.crypto import DecryptionError
+
+    with pytest.raises(DecryptionError):
+        box.decrypt(legacy_dev_token, context="ep-1")

@@ -2,11 +2,14 @@
 
 import base64
 import hashlib
+import json
 from functools import lru_cache
-from typing import Literal
+from typing import Any, Literal
 
-from pydantic import Field, SecretStr, model_validator
+from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+from relay.core.crypto import SecretBox
 
 Environment = Literal["development", "test", "production"]
 LogLevel = Literal["DEBUG", "INFO", "WARNING", "ERROR"]
@@ -56,8 +59,13 @@ class Settings(BaseSettings):
     ]
 
     # Endpoints and events
-    # Encrypts endpoint signing secrets at rest: base64 of 32 random bytes.
+    # Encrypts endpoint signing secrets (and MFA seeds) at rest: base64 of 32 random bytes.
     encryption_key: SecretStr = SecretStr(DEV_ENCRYPTION_KEY)
+    # Optional key ring: JSON object mapping key ID -> base64 32-byte key
+    # (e.g. '{"k1":"...","k2":"..."}'). When primary_key_id is set, new values are
+    # encrypted as v2:<key_id>:... while existing v1 and older v2 values remain readable.
+    encryption_primary_key_id: str | None = None
+    encryption_keys: SecretStr | None = None
     # None means "https only in production, http allowed in development and tests".
     endpoints_require_https: bool | None = None
     # Only for local development, where the receiver runs on a private address.
@@ -172,8 +180,52 @@ class Settings(BaseSettings):
             return self.endpoints_require_https
         return self.environment == "production"
 
+    @field_validator("encryption_keys", mode="before")
+    @classmethod
+    def _coerce_encryption_keys(cls, value: Any) -> Any:
+        if isinstance(value, dict):
+            return SecretStr(json.dumps(value))
+        return value
+
+    def parsed_encryption_keys(self) -> dict[str, str] | None:
+        if self.encryption_keys is None:
+            return None
+        try:
+            loaded = json.loads(self.encryption_keys.get_secret_value())
+        except json.JSONDecodeError as exc:
+            raise ValueError("RELAY_ENCRYPTION_KEYS must be valid JSON") from exc
+        if not isinstance(loaded, dict) or not all(
+            isinstance(k, str) and isinstance(v, str) for k, v in loaded.items()
+        ):
+            raise ValueError("RELAY_ENCRYPTION_KEYS must map string key IDs to base64 strings")
+        return dict(loaded)
+
+    def build_secret_box(self) -> SecretBox:
+        ring = self.parsed_encryption_keys()
+        raw_primary = self.encryption_key.get_secret_value()
+        key_base64: str | None = raw_primary
+        if (
+            self.encryption_primary_key_id is not None
+            and ring is not None
+            and self.encryption_primary_key_id in ring
+            and raw_primary == DEV_ENCRYPTION_KEY
+        ):
+            # When using the key ring with an explicit primary key ID and without overriding
+            # RELAY_ENCRYPTION_KEY, do not add DEV_ENCRYPTION_KEY to the decrypt ring.
+            key_base64 = None
+        return SecretBox(
+            key_base64,
+            primary_key_id=self.encryption_primary_key_id,
+            keys=ring,
+        )
+
     @model_validator(mode="after")
     def _production_needs_real_secrets(self) -> "Settings":
+        ring = self.parsed_encryption_keys()
+        # Validate the encryption key ring eagerly in all environments so typos fail fast.
+        if self.encryption_primary_key_id is not None or ring is not None:
+            self.build_secret_box()
+
         if self.environment == "production":
             secret = self.jwt_secret.get_secret_value()
             if secret == DEV_JWT_SECRET or len(secret) < 32:
@@ -181,7 +233,14 @@ class Settings(BaseSettings):
                     "RELAY_JWT_SECRET must be set to a random value of at least "
                     "32 characters in production"
                 )
-            if self.encryption_key.get_secret_value() == DEV_ENCRYPTION_KEY:
+            primary_secret = (
+                ring.get(self.encryption_primary_key_id, self.encryption_key.get_secret_value())
+                if (ring is not None and self.encryption_primary_key_id is not None)
+                else self.encryption_key.get_secret_value()
+            )
+            if primary_secret == DEV_ENCRYPTION_KEY or (
+                ring is not None and DEV_ENCRYPTION_KEY in ring.values()
+            ):
                 raise ValueError(
                     "RELAY_ENCRYPTION_KEY must be set to base64 of 32 random bytes in production"
                 )

@@ -7,7 +7,6 @@ from prometheus_client import start_http_server
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from relay.core.config import Settings, get_settings
-from relay.core.crypto import SecretBox
 from relay.core.live import LivePublisher
 from relay.core.logging import configure_logging
 from relay.core.redis import create_redis
@@ -41,7 +40,7 @@ def build_processor(
             allow_private_networks=settings.endpoints_allow_private_networks
         ),
         require_https=settings.endpoints_must_use_https,
-        secret_box=SecretBox(settings.encryption_key.get_secret_value()),
+        secret_box=settings.build_secret_box(),
         backoff=ScheduleBackoff(settings.retry_schedule_seconds),
         breaker=CircuitBreaker(
             BreakerConfig(
@@ -97,7 +96,7 @@ async def _main(settings: Settings) -> None:
     maintenance = MaintenanceWorker(
         sessions=sessions,
         settings=settings,
-        box=SecretBox(settings.encryption_key.get_secret_value()),
+        box=settings.build_secret_box(),
         redis=redis,
     )
     usage_flusher = ApiKeyUsageFlusher(

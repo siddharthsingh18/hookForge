@@ -9,7 +9,6 @@ import asyncio
 from datetime import UTC, datetime
 
 from relay.core.config import Settings, get_settings
-from relay.core.crypto import SecretBox
 from relay.core.logging import configure_logging
 from relay.db.session import create_engine, create_session_factory
 from relay.services.demo import SeedSummary, seed_demo
@@ -44,7 +43,7 @@ async def _main(settings: Settings) -> SeedSummary:
         return await seed_demo(
             create_session_factory(engine),
             settings=settings,
-            box=SecretBox(settings.encryption_key.get_secret_value()),
+            box=settings.build_secret_box(),
             now=datetime.now(UTC),
         )
     finally:
