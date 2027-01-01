@@ -147,6 +147,8 @@ async def update_endpoint(
         changes["event_types"] = sorted(set(changes["event_types"]))
     for field, value in changes.items():
         setattr(endpoint, field, value)
+    if "rate_limit_per_sec" in changes:
+        endpoint.throttled_until = None
     if changes:
         audit.record(
             session,
@@ -189,6 +191,7 @@ async def set_status(
             endpoint.breaker_state = BreakerState.CLOSED
             endpoint.consecutive_failures = 0
             endpoint.breaker_opened_at = None
+            endpoint.throttled_until = None
         audit.record(
             session,
             org_id=actor.org_id,

@@ -101,6 +101,10 @@ class Settings(BaseSettings):
     login_attempts_per_minute: int = Field(default=10, ge=1)
     registrations_per_hour: int = Field(default=10, ge=1)
 
+    # API key auth cache
+    api_key_cache_ttl_seconds: int = Field(default=60, ge=0, le=3600)
+    api_key_last_used_flush_interval_seconds: float = Field(default=30.0, gt=0, le=3600)
+
     # Worker
     worker_poll_interval_seconds: float = Field(default=1.0, gt=0, le=60)
     worker_batch_size: int = Field(default=50, ge=1, le=500)
@@ -109,6 +113,10 @@ class Settings(BaseSettings):
     # A claim is a lease. It must comfortably exceed the delivery timeout, so a
     # healthy worker always finishes before its lease runs out.
     worker_lock_seconds: int = Field(default=60, ge=5, le=600)
+    # How often one worker sweeps expired in-flight leases across the cluster.
+    worker_sweep_interval_seconds: float = Field(default=10.0, ge=0, le=3600)
+    # Maximum recovery probe deliveries claimed per batch across all endpoints.
+    worker_max_probes_per_batch: int = Field(default=5, ge=1, le=100)
     # Where the worker serves /metrics for Prometheus. 0 turns it off.
     worker_metrics_port: int = Field(default=9100, ge=0, le=65535)
 
@@ -116,6 +124,8 @@ class Settings(BaseSettings):
     delivery_connect_timeout_seconds: float = Field(default=5.0, gt=0, le=60)
     delivery_total_timeout_seconds: float = Field(default=15.0, gt=0, le=120)
     delivery_response_snippet_bytes: int = Field(default=2048, ge=0, le=65536)
+    delivery_max_keepalive_connections: int = Field(default=20, ge=0, le=200)
+    delivery_keepalive_expiry_seconds: float = Field(default=30.0, gt=0, le=300)
     # Seconds to wait before each attempt (JSON list in the env var). The first
     # is the delay before attempt 1; when the list runs out the delivery is dead.
     # Shorten it for demos, e.g. [0, 2, 2].

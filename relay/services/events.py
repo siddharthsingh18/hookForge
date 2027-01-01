@@ -59,6 +59,7 @@ async def create_event(
     subscriptions; it is how "send test event" works.
     """
     event_id = uuid.uuid4()
+    traceparent = current_traceparent()
 
     # INSERT ... ON CONFLICT DO NOTHING: the unique index on
     # (org_id, idempotency_key) decides the winner. If another request with the
@@ -73,10 +74,10 @@ async def create_event(
                 type=event_type,
                 payload=payload,
                 idempotency_key=idempotency_key,
-                traceparent=current_traceparent(),
+                traceparent=traceparent,
             )
             .on_conflict_do_nothing(index_elements=[Event.org_id, Event.idempotency_key])
-            .returning(Event.id)
+            .returning(Event.id, Event.created_at)
         )
     ).first()
 
@@ -113,7 +114,15 @@ async def create_event(
 
     await session.commit()
     metrics.EVENTS_INGESTED.inc()
-    event = await session.get_one(Event, event_id)
+    event = Event(
+        id=inserted.id,
+        org_id=org_id,
+        type=event_type,
+        payload=payload,
+        idempotency_key=idempotency_key,
+        traceparent=traceparent,
+        created_at=inserted.created_at,
+    )
     return IngestResult(event, deliveries_created=queued.rowcount, replayed=False)
 
 
