@@ -1,0 +1,576 @@
+@import "@fontsource-variable/bricolage-grotesque";
+@import "@fontsource-variable/ibm-plex-sans";
+@import "@fontsource/ibm-plex-mono/400.css";
+@import "@fontsource/ibm-plex-mono/500.css";
+@import "tailwindcss";
+
+/*
+ * Relay's "dispatch ledger" design.
+ *
+ * Warm paper and ink, like the dispatch notes and tracking slips of a delivery
+ * service. Signal orange is the one accent (actions, links, focus). Every other
+ * colour has a job: a delivery state, a circuit-breaker state or an HTTP status
+ * class, and nothing else.
+ *
+ * Fonts: Bricolage Grotesque for headings and figures, IBM Plex Sans for text,
+ * IBM Plex Mono only for data (ids, URLs, headers, signatures, status codes).
+ *
+ * Tokens are CSS variables: ink (dark, the default) and paper (light),
+ * chosen with the theme switch (data-theme on <html>).
+ */
+@theme {
+  --font-sans: "IBM Plex Sans Variable", ui-sans-serif, system-ui, "Segoe UI", sans-serif;
+  --font-display: "Bricolage Grotesque Variable", "IBM Plex Sans Variable", ui-sans-serif, sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, "Cascadia Code", Menlo, monospace;
+
+  /* One type scale: 12 / 13 / 15 / 18 / 24 / 32 / 44. */
+  --text-2xs: 0.6875rem;
+  --text-2xs--line-height: 1rem;
+
+  --color-canvas: var(--paper);
+  --color-panel: var(--card);
+  --color-raised: var(--field);
+  --color-hover: var(--tint);
+  --color-sunken: var(--sunken);
+  --color-line: var(--rule);
+  --color-line-strong: var(--rule-strong);
+
+  --color-fg: var(--ink);
+  --color-fg-2: var(--ink-2);
+  --color-fg-3: var(--ink-3);
+
+  --color-accent: var(--signal);
+  --color-accent-hover: var(--signal-hover);
+  --color-accent-soft: var(--signal-soft);
+  --color-accent-line: var(--signal-line);
+  --color-on-accent: var(--on-signal);
+
+  /* Delivery states, reused with the same meaning for breaker states and HTTP
+     classes: ok = succeeded / closed / 2xx; warn = retrying / half-open / 4xx;
+     bad = dead / open / 5xx; flight = in flight; pending = pending / 3xx. */
+  --color-ok: var(--state-ok);
+  --color-ok-soft: var(--state-ok-soft);
+  --color-warn: var(--state-warn);
+  --color-warn-soft: var(--state-warn-soft);
+  --color-bad: var(--state-bad);
+  --color-bad-soft: var(--state-bad-soft);
+  --color-flight: var(--state-flight);
+  --color-flight-soft: var(--state-flight-soft);
+  --color-pending: var(--state-pending);
+
+  --shadow-pop: var(--elevation);
+
+  --animate-flash: flash 1.6s ease-out;
+  --animate-pulse-dot: pulse-dot 2s ease-in-out infinite;
+  --animate-rise: rise 220ms cubic-bezier(0.2, 0.7, 0.2, 1);
+  --animate-fade: fade 150ms ease-out;
+  --animate-slide-in: slide-in 260ms cubic-bezier(0.2, 0.7, 0.2, 1);
+  --animate-grow: grow 420ms cubic-bezier(0.2, 0.7, 0.2, 1) both;
+  --animate-shimmer: shimmer 1.4s ease-in-out infinite;
+  --animate-pop: pop 260ms cubic-bezier(0.2, 0.7, 0.2, 1) both;
+  --animate-reveal: reveal 600ms cubic-bezier(0.2, 0.7, 0.2, 1) both;
+}
+
+/* Ink: the default. Near-black with a warm undertone with vivid, high-contrast signal
+   colours, so live state reads from across the room. */
+:root,
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --paper: #0e0c0a;
+  --card: #171411;
+  --field: #1e1a16;
+  --tint: #26211c;
+  --sunken: #080706;
+  --rule: #2a251f;
+  --rule-strong: #3b342c;
+  --ink: #f4f2ec;
+  --ink-2: #bdb6ab;
+  --ink-3: #958d81;
+  --signal: #ff6b1a;
+  --signal-hover: #ff8a47;
+  --signal-soft: rgb(255 107 26 / 0.14);
+  --signal-line: rgb(255 107 26 / 0.45);
+  --on-signal: #160900;
+  --state-ok: #2ee59d;
+  --state-ok-soft: rgb(46 229 157 / 0.13);
+  --state-warn: #ffb224;
+  --state-warn-soft: rgb(255 178 36 / 0.13);
+  --state-bad: #ff4d5e;
+  --state-bad-soft: rgb(255 77 94 / 0.14);
+  --state-flight: #5aa9ff;
+  --state-flight-soft: rgb(90 169 255 / 0.14);
+  --state-pending: #958d81;
+  --elevation: 0 0 0 1px rgb(255 255 255 / 0.06), 0 24px 60px -16px rgb(0 0 0 / 0.85);
+  --glow-signal: 0 0 0 1px rgb(255 107 26 / 0.5), 0 8px 32px -6px rgb(255 107 26 / 0.55);
+  --dot: rgb(255 255 255 / 0.055);
+  --json-key: #8fb8ff;
+  --json-string: #7ee8b4;
+  --json-number: #ffb86b;
+  --json-literal: #d9a6ff;
+}
+
+/* Paper: the light alternative, from the theme switch. */
+:root[data-theme="light"] {
+  color-scheme: light;
+  --paper: #f4f1ea;
+  --card: #ffffff;
+  --field: #fbfaf6;
+  --tint: #efebe2;
+  --sunken: #eae6dc;
+  --rule: #e2dccf;
+  --rule-strong: #cfc8b8;
+  --ink: #16150f;
+  --ink-2: #4f4c44;
+  --ink-3: #6a665c;
+  --signal: #c2410c;
+  --signal-hover: #a3360a;
+  --signal-soft: rgb(194 65 12 / 0.09);
+  --signal-line: rgb(194 65 12 / 0.35);
+  --on-signal: #ffffff;
+  --state-ok: #0f7a3d;
+  --state-ok-soft: rgb(15 122 61 / 0.1);
+  --state-warn: #9a5b05;
+  --state-warn-soft: rgb(154 91 5 / 0.11);
+  --state-bad: #b3171b;
+  --state-bad-soft: rgb(179 23 27 / 0.08);
+  --state-flight: #1d4ed8;
+  --state-flight-soft: rgb(29 78 216 / 0.09);
+  --state-pending: #6b6a64;
+  --elevation: 0 1px 2px rgb(26 25 21 / 0.06), 0 18px 44px -12px rgb(26 25 21 / 0.25);
+  --glow-signal: 0 0 0 1px rgb(194 65 12 / 0.4), 0 8px 24px -8px rgb(194 65 12 / 0.45);
+  --dot: rgb(26 25 21 / 0.07);
+  --json-key: #1d4ed8;
+  --json-string: #15803d;
+  --json-number: #a3360a;
+  --json-literal: #7c3aed;
+}
+
+@keyframes flash {
+  from {
+    background-color: var(--color-accent-soft);
+  }
+  to {
+    background-color: transparent;
+  }
+}
+
+@keyframes pulse-dot {
+  0%,
+  100% {
+    box-shadow: 0 0 0 0 color-mix(in srgb, var(--color-ok) 45%, transparent);
+  }
+  50% {
+    box-shadow: 0 0 0 5px transparent;
+  }
+}
+
+@keyframes fade {
+  from {
+    opacity: 0;
+  }
+}
+
+@keyframes rise {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@keyframes slide-in {
+  from {
+    opacity: 0;
+    transform: translateY(-10px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+/* Chart bars grow up from the baseline. */
+@keyframes grow {
+  from {
+    transform: scaleY(0);
+  }
+  to {
+    transform: scaleY(1);
+  }
+}
+
+@keyframes pop {
+  from {
+    opacity: 0;
+    transform: scale(0.6);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+/* Lines and bars revealed left to right, as if being drawn. */
+@keyframes reveal {
+  from {
+    clip-path: inset(0 100% 0 0);
+  }
+  to {
+    clip-path: inset(0 0 0 0);
+  }
+}
+
+/* Skeleton placeholders: a soft band passing over. */
+@keyframes shimmer {
+  from {
+    background-position: 100% 0;
+  }
+  to {
+    background-position: -100% 0;
+  }
+}
+
+body {
+  @apply bg-canvas font-sans text-fg antialiased;
+  background-image: radial-gradient(var(--dot) 1px, transparent 1px);
+  background-size: 22px 22px;
+  background-attachment: fixed;
+  font-size: 15px;
+  text-rendering: optimizeLegibility;
+}
+
+/* In the base layer, so a utility such as font-mono on a heading still wins. */
+@layer base {
+  h1,
+  h2,
+  h3 {
+    font-family: var(--font-display);
+    font-optical-sizing: auto;
+  }
+}
+
+.font-display {
+  font-family: var(--font-display);
+  font-optical-sizing: auto;
+}
+
+::selection {
+  background: var(--color-accent-soft);
+  color: var(--color-fg);
+}
+
+/* One visible focus style everywhere, for keyboard users. */
+:focus-visible {
+  outline: 2px solid var(--color-accent);
+  outline-offset: 2px;
+}
+
+/* JSON inspector syntax colours, per theme. */
+.json-key {
+  color: var(--json-key);
+}
+.json-string {
+  color: var(--json-string);
+}
+.json-number {
+  color: var(--json-number);
+}
+.json-literal {
+  color: var(--json-literal);
+}
+.json-punct {
+  color: var(--color-fg-3);
+}
+
+.skeleton {
+  border-radius: 6px;
+  background: linear-gradient(90deg, var(--color-hover) 25%, var(--color-sunken) 50%, var(--color-hover) 75%);
+  background-size: 200% 100%;
+  animation: var(--animate-shimmer);
+}
+
+/* Quiet scrollbars that don't fight the content. In the base layer, so a
+   utility on an element (like the tab strip's hidden scrollbar) can override it. */
+@layer base {
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: var(--color-line-strong) transparent;
+  }
+}
+
+/* A strip that scrolls sideways on a phone without ever drawing a scrollbar,
+   including Windows' classic scrollbars with arrow buttons. */
+.no-scrollbar {
+  scrollbar-width: none;
+}
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+
+/*
+ * Native controls, designed rather than left to the browser.
+ *
+ * Dropdowns use the browser's customizable select (appearance: base-select):
+ * still a real <select>, so keyboard use, screen readers and form behaviour are
+ * the browser's own, but the open list is ours. Browsers without it fall back
+ * to a dark native list.
+ */
+option {
+  background-color: var(--color-raised);
+  color: var(--color-fg);
+}
+
+@supports (appearance: base-select) {
+  select,
+  ::picker(select) {
+    appearance: base-select;
+  }
+
+  select {
+    display: flex;
+    align-items: center;
+    /* The arrow below replaces the drawn chevron used without base-select. */
+    background-image: none;
+  }
+
+  select::picker-icon {
+    content: "";
+    width: 16px;
+    height: 16px;
+    margin-inline-start: auto;
+    background-color: var(--color-fg-3);
+    mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='black' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m4.5 6.5 3.5 3.5 3.5-3.5'/%3E%3C/svg%3E")
+      center / contain no-repeat;
+    transition: rotate 150ms ease-out;
+  }
+
+  select:open::picker-icon {
+    rotate: 180deg;
+  }
+
+  /* A select laid over a custom face (the organisation switcher) draws nothing itself. */
+  select[data-overlay]::picker-icon {
+    display: none;
+  }
+
+  ::picker(select) {
+    margin-block: 6px;
+    padding: 4px;
+    min-width: anchor-size(width);
+    max-height: min(320px, 50vh);
+    overflow-y: auto;
+    border: 1px solid var(--color-line-strong);
+    border-radius: 10px;
+    background: var(--color-raised);
+    color: var(--color-fg);
+    box-shadow: var(--shadow-pop);
+    font-size: 13px;
+    opacity: 1;
+    translate: 0 0;
+    transition:
+      opacity 120ms ease-out,
+      translate 120ms ease-out,
+      display 120ms allow-discrete,
+      overlay 120ms allow-discrete;
+  }
+
+  @starting-style {
+    ::picker(select):popover-open {
+      opacity: 0;
+      translate: 0 -4px;
+    }
+  }
+
+  option {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 7px 10px;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--color-fg-2);
+    cursor: pointer;
+    outline: none;
+    transition: background-color 80ms;
+  }
+
+  option:hover,
+  option:focus-visible {
+    background: var(--color-hover);
+    color: var(--color-fg);
+    /* The highlight already marks the active option; no ring on top. */
+    outline: none;
+  }
+
+  option:checked {
+    color: var(--color-fg);
+  }
+
+  option::checkmark {
+    order: 1;
+    margin-inline-start: auto;
+    color: var(--color-accent);
+  }
+}
+
+/* Date fields: a quiet calendar button instead of the bright default. */
+input[type="datetime-local"]::-webkit-calendar-picker-indicator {
+  opacity: 0.45;
+  cursor: pointer;
+  transition: opacity 100ms;
+}
+input[type="datetime-local"]::-webkit-calendar-picker-indicator:hover {
+  opacity: 0.9;
+}
+input[type="datetime-local"]::-webkit-datetime-edit {
+  color: var(--color-fg);
+}
+input[type="datetime-local"]:invalid::-webkit-datetime-edit,
+input[type="datetime-local"]:not(:focus)[value=""]::-webkit-datetime-edit {
+  color: var(--color-fg-3);
+}
+
+/* Number fields: no spinner arrows; people type the number. */
+input[type="number"]::-webkit-inner-spin-button,
+input[type="number"]::-webkit-outer-spin-button {
+  appearance: none;
+  margin: 0;
+}
+input[type="number"] {
+  appearance: textfield;
+}
+
+/* Saved logins: Chrome paints autofilled fields pale blue or yellow. Keep ours. */
+input:-webkit-autofill,
+input:-webkit-autofill:hover,
+input:-webkit-autofill:focus {
+  -webkit-text-fill-color: var(--color-fg);
+  caret-color: var(--color-fg);
+  box-shadow: 0 0 0 1000px var(--color-raised) inset;
+  transition: background-color 9999s ease-out;
+}
+
+/* Numbers that line up in columns. */
+.tabular {
+  font-variant-numeric: tabular-nums;
+}
+
+/* A light that follows the pointer across a card (--sx, --sy set from JS),
+   and the card's border lighting up near the pointer. */
+.spotlight {
+  position: relative;
+  isolation: isolate;
+}
+.spotlight::before,
+.spotlight::after {
+  content: "";
+  position: absolute;
+  border-radius: inherit;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 200ms ease-out;
+}
+.spotlight::before {
+  inset: 0;
+  z-index: -1;
+  background: radial-gradient(360px circle at var(--sx, 50%) var(--sy, 50%), var(--color-accent-soft), transparent 65%);
+}
+.spotlight::after {
+  inset: -1px;
+  padding: 1px;
+  background: radial-gradient(220px circle at var(--sx, 50%) var(--sy, 50%), var(--color-accent-line), transparent 70%);
+  mask:
+    linear-gradient(#000 0 0) content-box,
+    linear-gradient(#000 0 0);
+  mask-composite: exclude;
+}
+.spotlight:hover::before,
+.spotlight:hover::after {
+  opacity: 1;
+}
+
+/* Pulled a few pixels towards the cursor (--mx, --my), springing back on leave. */
+.magnetic {
+  translate: var(--mx, 0px) var(--my, 0px);
+  transition:
+    translate 220ms cubic-bezier(0.2, 0.8, 0.2, 1.4),
+    background-color 150ms,
+    box-shadow 200ms;
+}
+
+/* A path that carries traffic: small dashes flowing in the direction of travel. */
+@keyframes dash-flow {
+  to {
+    stroke-dashoffset: -24;
+  }
+}
+.flow {
+  stroke-dasharray: 2 10;
+  animation: dash-flow 0.9s linear infinite;
+}
+
+/* The live beacon: rings that spread from a dot. */
+@keyframes beacon {
+  from {
+    transform: scale(1);
+    opacity: 0.6;
+  }
+  to {
+    transform: scale(3.2);
+    opacity: 0;
+  }
+}
+.beacon::before,
+.beacon::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: 9999px;
+  background: currentColor;
+  animation: beacon 1.8s cubic-bezier(0.2, 0.7, 0.2, 1) infinite;
+}
+.beacon::after {
+  animation-delay: 0.9s;
+}
+
+/* Page changes: the new page slides up out of a soft blur while the old one
+   steps back (View Transitions API; browsers without it simply swap). */
+::view-transition-old(root) {
+  animation: vt-out 180ms ease-in both;
+}
+::view-transition-new(root) {
+  animation: vt-in 320ms cubic-bezier(0.2, 0.8, 0.2, 1) both;
+}
+@keyframes vt-out {
+  to {
+    opacity: 0;
+    transform: scale(0.985);
+    filter: blur(4px);
+  }
+}
+@keyframes vt-in {
+  from {
+    opacity: 0;
+    transform: translateY(14px);
+    filter: blur(6px);
+  }
+}
+/* The header and tabs stay put while the page underneath changes. */
+header {
+  view-transition-name: app-header;
+}
+::view-transition-group(app-header) {
+  animation: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    transition-duration: 0.01ms !important;
+  }
+}
