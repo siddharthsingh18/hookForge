@@ -54,7 +54,13 @@ test("edge security headers are present and the dashboard produces zero CSP repo
     await expect(page.getByRole("navigation", { name: "Main" })).toBeVisible();
   }
 
-  // Trigger <select> SVG chevron styling & modal opening on /endpoints.
+  // Trigger <select> SVG chevron & base-select picker opening on /deliveries and modal on /endpoints.
+  await page.goto("/deliveries");
+  const statusSelect = page.getByLabel("Status");
+  await statusSelect.click();
+  await statusSelect.selectOption("pending");
+  await expect(statusSelect).toHaveValue("pending");
+
   await page.goto("/endpoints");
   await page.getByRole("button", { name: "Add endpoint" }).first().click();
   await expect(page.getByRole("dialog", { name: "Add endpoint" })).toBeVisible();

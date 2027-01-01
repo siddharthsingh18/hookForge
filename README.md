@@ -2,7 +2,7 @@
 
 Reliable, signed webhook delivery: a transactional outbox, retries with backoff, a dead-letter queue and replay.
 
-[![CI](https://github.com/priyadharshanexe/relay/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/priyadharshanexe/relay/actions/workflows/ci.yml)
+[![CI](https://github.com/siddharthsingh18/hookForge/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/siddharthsingh18/hookForge/actions/workflows/ci.yml)
 [![Licence: MIT](https://img.shields.io/badge/licence-MIT-blue.svg)](LICENSE)
 ![Python 3.13](https://img.shields.io/badge/python-3.13-3776AB.svg)
 ![FastAPI](https://img.shields.io/badge/FastAPI-PostgreSQL%2016%20%C2%B7%20Redis%207-009688.svg)
@@ -321,10 +321,10 @@ npm run e2e
 
 | Suite | Count | What it covers |
 |---|---|---|
-| Backend ([tests](tests)) | 590 | unit tests for the pure domain logic (backoff, breaker, token bucket, signing, SSRF), and integration tests against real Postgres and Redis: claiming under concurrency, lease recovery, the outbox, replay, auth and roles |
-| Frontend ([frontend/src](frontend/src)) | 197 | components, pages and the API client (Vitest, Testing Library) |
-| End-to-end ([frontend/e2e](frontend/e2e)) | 3 | a real browser against the whole Docker stack: a failing delivery is dead-lettered and replayed, a teammate is invited and removed, the tab bar layout |
-| Alert rules ([alerts.test.yml](infra/observability/prometheus/alerts.test.yml)) | 3 alerts | `promtool test rules` |
+| Backend ([tests](tests)) | 683 | unit tests for the pure domain logic (backoff, breaker, token bucket, signing, SSRF, headers, wildcard matching), and integration tests against real Postgres and Redis: claiming under concurrency, lease recovery, bulk batch outbox, replay, auth, MFA, API-key scopes, audit log, and quotas |
+| Frontend ([frontend/src](frontend/src)) | 222 | components, pages, lazy-route fallback/recovery, and the API client (Vitest, Testing Library) |
+| End-to-end ([frontend/e2e](frontend/e2e)) | 5 | real Chromium browser flows against the whole Docker stack: CSP headers, failing delivery dead-letter & replay, API keys/410 re-enable/audit/usage/MFA, teammate invitation, and tab bar layout |
+| Alert rules ([alerts.test.yml](infra/observability/prometheus/alerts.test.yml)) | 7 alerts | `promtool test rules` |
 
 [CI](.github/workflows/ci.yml) runs on every push and pull request: ruff, strict mypy and pytest; typecheck, tests and build for the dashboard; the alert rule tests; a gitleaks secret scan; the Docker image builds; and the end-to-end flows against the composed stack.
 
