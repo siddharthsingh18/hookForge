@@ -151,9 +151,18 @@ export function Layout() {
           >
             <ThemeButton />
             <span aria-hidden="true" className="mx-1 h-5 w-px bg-line max-md:hidden" />
-            <p className="max-w-56 truncate px-2 text-xs text-fg-2 max-md:py-2" title={session.user.email}>
-              {session.user.email}
-            </p>
+            <Link
+              to="/account"
+              className="flex max-w-56 items-center gap-1.5 truncate rounded-[5px] px-2 py-1 text-xs text-fg-2 transition-colors hover:bg-hover hover:text-fg max-md:py-2"
+              title={`Account security — ${session.user.email}`}
+            >
+              <span className="truncate">{session.user.email}</span>
+              {session.user.email_verified === false && (
+                <span className="shrink-0 rounded bg-warn-soft px-1 text-2xs font-medium text-warn">
+                  Unverified
+                </span>
+              )}
+            </Link>
             <button
               type="button"
               onClick={() => void logout()}

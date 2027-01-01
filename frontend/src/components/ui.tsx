@@ -459,6 +459,8 @@ interface ModalProps {
 export function Modal({ title, open, onClose, dismissible = true, children }: ModalProps) {
   const panel = useRef<HTMLDivElement>(null);
   const titleId = useId();
+  const closeRef = useRef(onClose);
+  closeRef.current = onClose;
 
   useEffect(() => {
     if (!open) return;
@@ -469,14 +471,14 @@ export function Modal({ title, open, onClose, dismissible = true, children }: Mo
     (first ?? panel.current)?.focus();
 
     function onKeyDown(event: KeyboardEvent) {
-      if (event.key === "Escape" && dismissible) onClose();
+      if (event.key === "Escape" && dismissible) closeRef.current();
     }
     document.addEventListener("keydown", onKeyDown);
     return () => {
       document.removeEventListener("keydown", onKeyDown);
       previouslyFocused?.focus?.();
     };
-  }, [open, onClose, dismissible]);
+  }, [open, dismissible]);
 
   if (!open) return null;
   return (
