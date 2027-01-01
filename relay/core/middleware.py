@@ -13,10 +13,12 @@ It is a plain ASGI middleware rather than ``BaseHTTPMiddleware`` so that streami
 responses (the SSE live feed) pass through untouched.
 """
 
+import ipaddress
 import json
 import re
 import time
 import uuid
+from collections.abc import Sequence
 
 import structlog
 from starlette.datastructures import MutableHeaders
@@ -30,6 +32,82 @@ log = get_logger("relay.http")
 
 _VALID_REQUEST_ID = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
 _QUIET_PATHS = frozenset({"/healthz", "/readyz", "/metrics"})
+_IPAddress = ipaddress.IPv4Address | ipaddress.IPv6Address
+_IPNetwork = ipaddress.IPv4Network | ipaddress.IPv6Network
+
+
+def _parse_ip(raw: str) -> _IPAddress | None:
+    value = raw.strip()
+    if not value:
+        return None
+    if value.startswith("["):
+        end = value.find("]")
+        if end == -1:
+            return None
+        value = value[1:end]
+    elif value.count(":") == 1:
+        host, _, port = value.partition(":")
+        if port.isdigit():
+            value = host
+    try:
+        return ipaddress.ip_address(value)
+    except ValueError:
+        return None
+
+
+def _is_trusted_ip(ip: _IPAddress, networks: tuple[_IPNetwork, ...]) -> bool:
+    return any(ip in net for net in networks)
+
+
+class TrustedProxyMiddleware:
+    """Resolve client IP and scheme from forwarded headers only for trusted proxy CIDRs."""
+
+    def __init__(self, app: ASGIApp, *, trusted_cidrs: Sequence[str]) -> None:
+        self.app = app
+        self._networks: tuple[_IPNetwork, ...] = tuple(
+            ipaddress.ip_network(cidr, strict=False) for cidr in trusted_cidrs
+        )
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] not in {"http", "websocket"} or not self._networks:
+            await self.app(scope, receive, send)
+            return
+
+        client = scope.get("client")
+        peer_ip = _parse_ip(client[0]) if client else None
+        if peer_ip is None or not _is_trusted_ip(peer_ip, self._networks):
+            await self.app(scope, receive, send)
+            return
+
+        xff_values: list[bytes] = []
+        forwarded_proto: str | None = None
+        for name, value in scope.get("headers", []):
+            if name == b"x-forwarded-for":
+                xff_values.append(value)
+            elif name == b"x-forwarded-proto":
+                forwarded_proto = value.decode("latin-1").split(",")[-1].strip().lower()
+
+        if forwarded_proto in {"http", "https", "ws", "wss"}:
+            scope["scheme"] = (
+                forwarded_proto.replace("http", "ws")
+                if scope["type"] == "websocket"
+                else forwarded_proto
+            )
+
+        if xff_values:
+            hops = [part.strip() for part in b",".join(xff_values).decode("latin-1").split(",")]
+            resolved: _IPAddress | None = None
+            for raw_hop in reversed(hops):
+                hop_ip = _parse_ip(raw_hop)
+                if hop_ip is None:
+                    break
+                resolved = hop_ip
+                if not _is_trusted_ip(hop_ip, self._networks):
+                    break
+            if resolved is not None and client is not None:
+                scope["client"] = (str(resolved), client[1])
+
+        await self.app(scope, receive, send)
 
 
 def _incoming_request_id(scope: Scope) -> str | None:

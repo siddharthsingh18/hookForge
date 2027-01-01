@@ -2,6 +2,7 @@
 
 import base64
 import hashlib
+import ipaddress
 import json
 from functools import lru_cache
 from typing import Any, Literal
@@ -10,6 +11,8 @@ from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from relay.core.crypto import SecretBox
+
+IPNetwork = ipaddress.IPv4Network | ipaddress.IPv6Network
 
 Environment = Literal["development", "test", "production"]
 LogLevel = Literal["DEBUG", "INFO", "WARNING", "ERROR"]
@@ -57,6 +60,15 @@ class Settings(BaseSettings):
         "http://localhost:8080",  # dashboard container
         "http://localhost:8000",
     ]
+    # CIDRs allowed to supply X-Forwarded-For / X-Forwarded-Proto headers.
+    trusted_proxy_cidrs: list[str] = ["127.0.0.1/32", "::1/128"]
+
+    # Production endpoint visibility controls.
+    # None means enabled in dev/test and disabled in production.
+    docs_enabled: bool | None = None
+    metrics_public: bool | None = None
+    metrics_auth_token: SecretStr | None = None
+    metrics_allow_cidrs: list[str] = []
 
     # Endpoints and events
     # Encrypts endpoint signing secrets (and MFA seeds) at rest: base64 of 32 random bytes.
@@ -179,6 +191,49 @@ class Settings(BaseSettings):
         if self.endpoints_require_https is not None:
             return self.endpoints_require_https
         return self.environment == "production"
+
+    @property
+    def docs_are_enabled(self) -> bool:
+        if self.docs_enabled is not None:
+            return self.docs_enabled
+        return self.environment != "production"
+
+    @property
+    def metrics_are_public(self) -> bool:
+        if self.metrics_public is not None:
+            return self.metrics_public
+        return self.environment != "production"
+
+    @property
+    def trusted_proxy_networks(self) -> tuple[IPNetwork, ...]:
+        return tuple(ipaddress.ip_network(cidr, strict=False) for cidr in self.trusted_proxy_cidrs)
+
+    @property
+    def metrics_allow_networks(self) -> tuple[IPNetwork, ...]:
+        return tuple(ipaddress.ip_network(cidr, strict=False) for cidr in self.metrics_allow_cidrs)
+
+    @field_validator("allowed_origins")
+    @classmethod
+    def _reject_wildcard_origin(cls, value: list[str]) -> list[str]:
+        if "*" in value:
+            raise ValueError("RELAY_ALLOWED_ORIGINS cannot contain '*' when credentials are used")
+        return value
+
+    @field_validator("trusted_proxy_cidrs")
+    @classmethod
+    def _validate_trusted_proxy_cidrs(cls, value: list[str]) -> list[str]:
+        normalized: list[str] = []
+        for entry in value:
+            net = ipaddress.ip_network(entry, strict=False)
+            if net.prefixlen == 0:
+                raise ValueError("RELAY_TRUSTED_PROXY_CIDRS cannot contain catch-all /0 networks")
+            normalized.append(str(net))
+        return normalized
+
+    @field_validator("metrics_allow_cidrs")
+    @classmethod
+    def _validate_metrics_allow_cidrs(cls, value: list[str]) -> list[str]:
+        return [str(ipaddress.ip_network(entry, strict=False)) for entry in value]
 
     @field_validator("encryption_keys", mode="before")
     @classmethod

@@ -1,14 +1,18 @@
 """``GET /metrics`` for Prometheus."""
 
+import hmac
+import ipaddress
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, Response
+from fastapi import APIRouter, Depends, Request, Response
 from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine
 
-from relay.api.deps import get_engine
+from relay.api.deps import SettingsDep, get_engine
 from relay.core import metrics
+from relay.core.config import Settings
+from relay.core.errors import AppError
 from relay.core.logging import get_logger
 
 router = APIRouter(tags=["health"])
@@ -51,8 +55,45 @@ async def refresh_queue_gauges(engine: AsyncEngine) -> None:
         metrics.BREAKER_OPEN_ENDPOINTS.set(int(await connection.scalar(_OPEN_BREAKERS) or 0))
 
 
+def _authorize_metrics(request: Request, settings: Settings) -> None:
+    if settings.metrics_auth_token is not None:
+        scheme, _, token = request.headers.get("authorization", "").partition(" ")
+        expected = settings.metrics_auth_token.get_secret_value()
+        if (
+            scheme.lower() != "bearer"
+            or not token
+            or not hmac.compare_digest(token.strip(), expected)
+        ):
+            raise AppError(
+                401,
+                "not_authenticated",
+                "Metrics authentication required.",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+        return
+
+    if settings.metrics_are_public:
+        return
+
+    client_host = request.client.host if request.client else None
+    if client_host and settings.metrics_allow_networks:
+        try:
+            client_ip = ipaddress.ip_address(client_host)
+            if any(client_ip in net for net in settings.metrics_allow_networks):
+                return
+        except ValueError:
+            pass
+
+    raise AppError(404, "not_found", "Not found.")
+
+
 @router.get("/metrics", include_in_schema=False)
-async def prometheus_metrics(engine: Annotated[AsyncEngine, Depends(get_engine)]) -> Response:
+async def prometheus_metrics(
+    request: Request,
+    settings: SettingsDep,
+    engine: Annotated[AsyncEngine, Depends(get_engine)],
+) -> Response:
+    _authorize_metrics(request, settings)
     try:
         await refresh_queue_gauges(engine)
     except Exception as exc:

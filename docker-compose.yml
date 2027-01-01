@@ -77,13 +77,11 @@ services:
     <<: *app
     environment:
       <<: *app-environment
-      # Visitors reach the API through Caddy (the web service), so the address
-      # the API sees is Caddy's. Trust the X-Forwarded-For header Caddy sets,
-      # or every visitor would share one sign-up and login allowance. Caddy
-      # replaces any X-Forwarded-For a visitor sends, so it cannot be spoofed
-      # through it; the port below is bound to this machine only, so nothing
-      # else can reach the API directly to spoof it either.
-      FORWARDED_ALLOW_IPS: "*"
+      # Visitors reach the API through Caddy (the web service) on the internal
+      # Docker network. Trust X-Forwarded-For only from loopback and private
+      # bridge subnets instead of a wildcard '*', so forwarded headers cannot be
+      # spoofed from outside those proxy ranges.
+      RELAY_TRUSTED_PROXY_CIDRS: '["127.0.0.1/32","::1/128","10.0.0.0/8","172.16.0.0/12","192.168.0.0/16"]'
     ports:
       - "127.0.0.1:${RELAY_API_HOST_PORT:-8000}:8000"
 

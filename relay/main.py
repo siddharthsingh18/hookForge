@@ -7,6 +7,7 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
 from fastapi import APIRouter, FastAPI
+from fastapi.middleware.cors import CORSMiddleware
 
 from relay import __version__
 from relay.api import (
@@ -26,7 +27,7 @@ from relay.api import (
 from relay.core.config import Settings, get_settings
 from relay.core.errors import register_exception_handlers
 from relay.core.logging import configure_logging, get_logger
-from relay.core.middleware import RequestContextMiddleware
+from relay.core.middleware import RequestContextMiddleware, TrustedProxyMiddleware
 from relay.core.redis import create_redis
 from relay.core.telemetry import configure_tracing, instrument_app, instrument_engine
 from relay.db.session import create_engine, create_session_factory
@@ -66,14 +67,33 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 tracer_provider.shutdown()  # flush spans still in the buffer
             log.info("api.stopped")
 
+    enable_docs = settings.docs_are_enabled
     app = FastAPI(
         title="Relay",
         summary="Reliable, signed webhook delivery.",
         version=__version__,
         lifespan=lifespan,
+        docs_url="/docs" if enable_docs else None,
+        redoc_url="/redoc" if enable_docs else None,
+        openapi_url="/openapi.json" if enable_docs else None,
     )
     register_exception_handlers(app)
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=settings.allowed_origins,
+        allow_credentials=True,
+        allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+        allow_headers=[
+            "Authorization",
+            "Content-Type",
+            "Idempotency-Key",
+            "X-Org-ID",
+            "X-Request-ID",
+        ],
+        expose_headers=["X-Request-ID", "Retry-After"],
+    )
     app.add_middleware(RequestContextMiddleware)
+    app.add_middleware(TrustedProxyMiddleware, trusted_cidrs=settings.trusted_proxy_cidrs)
     instrument_app(app)
     app.include_router(health.router)
     app.include_router(metrics.router)
