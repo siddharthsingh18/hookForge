@@ -33,7 +33,7 @@ from relay.core.telemetry import context_from, get_tracer
 from relay.db.models import Attempt, Delivery, Endpoint, Event
 from relay.domain.backoff import BackoffPolicy, parse_retry_after
 from relay.domain.circuit_breaker import BreakerSnapshot, CircuitBreaker, PermissionKind
-from relay.domain.enums import BreakerState, DeliveryStatus, ErrorKind
+from relay.domain.enums import BreakerState, DeliveryStatus, EndpointStatus, ErrorKind
 from relay.domain.rate_limit import RateLimiter
 from relay.domain.signing import Signer
 from relay.domain.ssrf import (
@@ -43,6 +43,7 @@ from relay.domain.ssrf import (
     UnresolvableHostError,
     resolve_and_check_all,
 )
+from relay.services import notifications
 from relay.services.endpoints import active_secrets
 from relay.worker.sender import Sender, SendResult, clean_text, mask_headers
 
@@ -96,6 +97,7 @@ class _Job:
     body: bytes
     message_id: str
     secrets: list[str]
+    custom_headers: dict[str, str]
     org_id: uuid.UUID
     event_id: uuid.UUID
     event_type: str
@@ -120,6 +122,9 @@ class DeliveryProcessor:
         only_trusted: bool = False,
         publisher: LivePublisher | None = None,
         clock: Callable[[], datetime] = utc_now,
+        auto_disable_hours: float = 72.0,
+        auto_disable_max_failures: int = 0,
+        alert_cooldown_seconds: int = 3600,
     ) -> None:
         # URLs under trusted_url_prefix are our own built-in receiver: they live
         # on our network on purpose, so the address policy does not apply.
@@ -138,6 +143,9 @@ class DeliveryProcessor:
         self._rate_limiter = rate_limiter
         self._worker_id = worker_id
         self._clock = clock
+        self._auto_disable_hours = auto_disable_hours
+        self._auto_disable_max_failures = auto_disable_max_failures
+        self._alert_cooldown_seconds = alert_cooldown_seconds
 
     async def process(self, delivery_id: uuid.UUID) -> None:
         job = await self._prepare(delivery_id)
@@ -186,7 +194,25 @@ class DeliveryProcessor:
                 # (or already finished). Sending now would be a needless duplicate.
                 log.warning("deliver.lease_lost", delivery_id=str(delivery_id))
                 return None
+            if endpoint.deleted_at is not None:
+                await session.execute(
+                    update(Delivery)
+                    .where(Delivery.id == delivery_id, Delivery.locked_by == self._worker_id)
+                    .values(
+                        status=DeliveryStatus.DEAD,
+                        locked_until=None,
+                        locked_by=None,
+                        last_error="endpoint deleted",
+                    )
+                )
+                await session.commit()
+                return None
             now = self._clock()
+            if endpoint.status != EndpointStatus.ACTIVE:
+                await self._postpone(
+                    session, delivery_id, now + timedelta(seconds=30), reason="endpoint_inactive"
+                )
+                return None
 
             snapshot = BreakerSnapshot(
                 BreakerState(endpoint.breaker_state),
@@ -258,6 +284,7 @@ class DeliveryProcessor:
                 body=build_body(event.id, event.type, event.created_at, event.payload),
                 message_id=str(event.id),
                 secrets=secrets,
+                custom_headers={str(k): str(v) for k, v in (endpoint.custom_headers or {}).items()},
                 org_id=delivery.org_id,
                 event_id=event.id,
                 event_type=event.type,
@@ -294,7 +321,11 @@ class DeliveryProcessor:
 
     # --------------------------------------------------------------------- send
     async def _send(self, job: _Job, started_at: datetime) -> tuple[dict[str, str], SendResult]:
-        headers = {"content-type": "application/json", "user-agent": USER_AGENT}
+        headers = {
+            **job.custom_headers,
+            "content-type": "application/json",
+            "user-agent": USER_AGENT,
+        }
         if not job.secrets:
             return headers, SendResult(
                 0,
@@ -339,9 +370,11 @@ class DeliveryProcessor:
             if not lock_endpoint:
                 state_row = (
                     await session.execute(
-                        select(Endpoint.breaker_state, Endpoint.consecutive_failures).where(
-                            Endpoint.id == job.endpoint_id
-                        )
+                        select(
+                            Endpoint.breaker_state,
+                            Endpoint.consecutive_failures,
+                            Endpoint.first_failed_at,
+                        ).where(Endpoint.id == job.endpoint_id)
                     )
                 ).first()
                 if state_row is None:
@@ -349,6 +382,7 @@ class DeliveryProcessor:
                 lock_endpoint = (
                     state_row.breaker_state != BreakerState.CLOSED
                     or state_row.consecutive_failures > 0
+                    or state_row.first_failed_at is not None
                 )
 
             if lock_endpoint:
@@ -390,6 +424,7 @@ class DeliveryProcessor:
             if still_ours:
                 self._apply_outcome(delivery, result, now)
 
+            disabled_reason: str | None = None
             if endpoint is not None:
                 snapshot = BreakerSnapshot(
                     BreakerState(endpoint.breaker_state),
@@ -404,6 +439,11 @@ class DeliveryProcessor:
                 endpoint.breaker_state = updated.state
                 endpoint.consecutive_failures = updated.consecutive_failures
                 endpoint.breaker_opened_at = updated.changed_at
+                if result.succeeded:
+                    endpoint.first_failed_at = None
+                elif endpoint.first_failed_at is None:
+                    endpoint.first_failed_at = now
+
                 if updated.state is BreakerState.OPEN and snapshot.state is not BreakerState.OPEN:
                     log.warning(
                         "breaker.opened",
@@ -411,8 +451,58 @@ class DeliveryProcessor:
                         org_id=str(endpoint.org_id),
                         consecutive_failures=updated.consecutive_failures,
                     )
+                    await notifications.enqueue_breaker_opened_alert(
+                        session,
+                        org_id=endpoint.org_id,
+                        endpoint_id=endpoint.id,
+                        endpoint_url=endpoint.url,
+                        consecutive_failures=updated.consecutive_failures,
+                        cooldown_seconds=self._alert_cooldown_seconds,
+                        now=now,
+                    )
+
+                if (
+                    not result.succeeded
+                    and endpoint.deleted_at is None
+                    and endpoint.status != EndpointStatus.DISABLED
+                ):
+                    disabled_reason = self._check_auto_disable_reason(endpoint, result, now)
+                    if disabled_reason is not None:
+                        endpoint.status = EndpointStatus.DISABLED
+                        endpoint.disabled_at = now
+                        endpoint.disabled_reason = disabled_reason
+                        log.warning(
+                            "endpoint.auto_disabled",
+                            endpoint_id=str(endpoint.id),
+                            org_id=str(endpoint.org_id),
+                            reason=disabled_reason,
+                        )
+                        await notifications.enqueue_endpoint_disabled_alert(
+                            session,
+                            org_id=endpoint.org_id,
+                            endpoint_id=endpoint.id,
+                            endpoint_url=endpoint.url,
+                            reason=disabled_reason,
+                            now=now,
+                        )
+
+            if still_ours and delivery.status == DeliveryStatus.DEAD:
+                await notifications.enqueue_dead_delivery_alert(
+                    session,
+                    org_id=job.org_id,
+                    endpoint_id=job.endpoint_id,
+                    endpoint_url=job.url,
+                    delivery_id=delivery.id,
+                    event_type=job.event_type,
+                    error=delivery.last_error or "delivery exhausted retries",
+                    cooldown_seconds=self._alert_cooldown_seconds,
+                    now=now,
+                )
 
             await session.commit()
+
+        if disabled_reason is not None:
+            metrics.ENDPOINTS_AUTO_DISABLED.labels(reason=disabled_reason).inc()
 
         metrics.DELIVERY_ATTEMPTS.labels(result=result.error_kind or "success").inc()
         metrics.DELIVERY_DURATION.observe(result.duration_ms / 1000)
@@ -448,6 +538,23 @@ class DeliveryProcessor:
             outcome=delivery.status,
         )
 
+    def _check_auto_disable_reason(
+        self, endpoint: Endpoint, result: SendResult, now: datetime
+    ) -> str | None:
+        if result.status_code == 410:
+            return "http_410_gone"
+        failures = endpoint.consecutive_failures
+        if self._auto_disable_max_failures > 0 and failures >= self._auto_disable_max_failures:
+            return "prolonged_failure"
+        if (
+            self._auto_disable_hours > 0
+            and endpoint.first_failed_at is not None
+            and failures >= self._breaker.config.failure_threshold
+            and (now - endpoint.first_failed_at) >= timedelta(hours=self._auto_disable_hours)
+        ):
+            return "prolonged_failure"
+        return None
+
     def _apply_outcome(self, delivery: Delivery, result: SendResult, now: datetime) -> None:
         delivery.attempts = job_attempts = delivery.attempts + 1
         delivery.locked_until = None
@@ -456,6 +563,11 @@ class DeliveryProcessor:
         if result.succeeded:
             delivery.status = DeliveryStatus.SUCCEEDED
             delivery.last_error = None
+            return
+
+        if result.status_code == 410:
+            delivery.status = DeliveryStatus.DEAD
+            delivery.last_error = "http_status: receiver returned 410 Gone; endpoint disabled"
             return
 
         delivery.last_error = clean_text(

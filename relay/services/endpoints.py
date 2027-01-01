@@ -3,18 +3,19 @@
 import ipaddress
 import uuid
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from sqlalchemy import or_, select, text
+from sqlalchemy import delete, or_, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from relay.core.config import Settings
 from relay.core.crypto import SecretBox
 from relay.core.errors import AppError
-from relay.db.models import Endpoint, EndpointSecret
+from relay.db.models import Delivery, Endpoint, EndpointSecret
 from relay.domain import signing
-from relay.domain.enums import BreakerState, EndpointStatus
+from relay.domain.enums import BreakerState, DeliveryStatus, EndpointStatus
+from relay.domain.headers import InvalidCustomHeaderError, validate_custom_headers
 from relay.domain.ssrf import AddressPolicy, SsrfError, parse_target
 from relay.services import audit
 from relay.services.receivers import is_builtin_receiver_url
@@ -33,6 +34,24 @@ def _audit_details(actor: Actor, details: dict[str, Any] | None = None) -> dict[
     merged = dict(details or {})
     merged["api_key_id"] = str(actor.api_key_id)
     return merged
+
+
+def _validate_headers_field(headers: dict[str, str]) -> dict[str, str]:
+    try:
+        return validate_custom_headers(headers)
+    except InvalidCustomHeaderError as exc:
+        raise AppError(
+            422,
+            "validation_error",
+            "The request is not valid.",
+            [
+                {
+                    "loc": ["body", "custom_headers"],
+                    "msg": str(exc),
+                    "type": "custom_headers_invalid",
+                }
+            ],
+        ) from exc
 
 
 def validate_url(url: str, settings: Settings) -> None:
@@ -71,9 +90,13 @@ def _not_found() -> AppError:
 async def get_endpoint(
     session: AsyncSession, org_id: uuid.UUID, endpoint_id: uuid.UUID
 ) -> Endpoint:
-    # Filtering by org_id here is the tenancy boundary for every endpoint route.
+    # Filtering by org_id and deleted_at here is the tenancy + soft-delete boundary.
     endpoint = await session.scalar(
-        select(Endpoint).where(Endpoint.id == endpoint_id, Endpoint.org_id == org_id)
+        select(Endpoint).where(
+            Endpoint.id == endpoint_id,
+            Endpoint.org_id == org_id,
+            Endpoint.deleted_at.is_(None),
+        )
     )
     if endpoint is None:
         raise _not_found()
@@ -83,7 +106,7 @@ async def get_endpoint(
 async def list_endpoints(session: AsyncSession, org_id: uuid.UUID) -> list[Endpoint]:
     result = await session.scalars(
         select(Endpoint)
-        .where(Endpoint.org_id == org_id)
+        .where(Endpoint.org_id == org_id, Endpoint.deleted_at.is_(None))
         .order_by(Endpoint.created_at.desc(), Endpoint.id)
     )
     return list(result)
@@ -112,15 +135,18 @@ async def create_endpoint(
     settings: Settings,
     box: SecretBox,
     now: datetime,
+    custom_headers: dict[str, str] | None = None,
 ) -> tuple[Endpoint, str]:
     """Create an endpoint and its signing secret. The secret is returned once."""
     validate_url(url, settings)
+    cleaned_headers = _validate_headers_field(custom_headers) if custom_headers else {}
     endpoint = Endpoint(
         id=uuid.uuid4(),  # needed up front: the secret's encryption is bound to it
         org_id=actor.org_id,
         url=url,
         description=description,
         event_types=sorted(set(event_types)),
+        custom_headers=cleaned_headers,
         rate_limit_per_sec=rate_limit_per_sec,
     )
     secret_row, secret = _new_secret(endpoint.id, box, active_from=now)
@@ -154,6 +180,8 @@ async def update_endpoint(
         validate_url(changes["url"], settings)
     if "event_types" in changes:
         changes["event_types"] = sorted(set(changes["event_types"]))
+    if "custom_headers" in changes:
+        changes["custom_headers"] = _validate_headers_field(changes["custom_headers"])
     for field, value in changes.items():
         setattr(endpoint, field, value)
     if "rate_limit_per_sec" in changes:
@@ -173,9 +201,36 @@ async def update_endpoint(
     return endpoint
 
 
-async def delete_endpoint(session: AsyncSession, actor: Actor, endpoint_id: uuid.UUID) -> None:
+async def delete_endpoint(
+    session: AsyncSession,
+    actor: Actor,
+    endpoint_id: uuid.UUID,
+    *,
+    now: datetime | None = None,
+) -> None:
+    """Soft-delete the endpoint so historical deliveries and attempts survive,
+    while wiping signing secrets and cancelling queued deliveries."""
+    deleted_at = now or datetime.now(UTC)
     endpoint = await get_endpoint(session, actor.org_id, endpoint_id)
-    await session.delete(endpoint)
+    endpoint.deleted_at = deleted_at
+    endpoint.status = EndpointStatus.DISABLED
+    endpoint.disabled_at = deleted_at
+    endpoint.disabled_reason = "deleted"
+    await session.execute(delete(EndpointSecret).where(EndpointSecret.endpoint_id == endpoint.id))
+    await session.execute(
+        update(Delivery)
+        .where(
+            Delivery.endpoint_id == endpoint.id,
+            Delivery.status.in_((DeliveryStatus.PENDING, DeliveryStatus.RETRYING)),
+        )
+        .values(
+            status=DeliveryStatus.DEAD,
+            locked_until=None,
+            locked_by=None,
+            last_error="endpoint deleted",
+            updated_at=deleted_at,
+        )
+    )
     audit.record(
         session,
         org_id=actor.org_id,
@@ -191,16 +246,20 @@ async def delete_endpoint(session: AsyncSession, actor: Actor, endpoint_id: uuid
 async def set_status(
     session: AsyncSession, actor: Actor, endpoint_id: uuid.UUID, status: EndpointStatus
 ) -> Endpoint:
-    """Pause or resume. Deliveries for a paused endpoint are kept and wait."""
+    """Pause or resume/re-enable. Deliveries for a paused endpoint are kept and wait."""
     endpoint = await get_endpoint(session, actor.org_id, endpoint_id)
-    if endpoint.status != status:
+    was_active = endpoint.status == status
+    if not was_active:
         endpoint.status = status
         if status is EndpointStatus.ACTIVE:
-            # A deliberate resume is a fresh start for the circuit breaker too.
+            # A deliberate resume or re-enable is a fresh start for the circuit breaker too.
             endpoint.breaker_state = BreakerState.CLOSED
             endpoint.consecutive_failures = 0
+            endpoint.first_failed_at = None
             endpoint.breaker_opened_at = None
             endpoint.throttled_until = None
+            endpoint.disabled_at = None
+            endpoint.disabled_reason = None
         audit.record(
             session,
             org_id=actor.org_id,
@@ -210,6 +269,16 @@ async def set_status(
             target_id=endpoint.id,
             details=_audit_details(actor),
         )
+    elif status is EndpointStatus.ACTIVE and (
+        endpoint.disabled_at is not None or endpoint.breaker_state != BreakerState.CLOSED
+    ):
+        endpoint.breaker_state = BreakerState.CLOSED
+        endpoint.consecutive_failures = 0
+        endpoint.first_failed_at = None
+        endpoint.breaker_opened_at = None
+        endpoint.throttled_until = None
+        endpoint.disabled_at = None
+        endpoint.disabled_reason = None
     await session.commit()
     await session.refresh(endpoint)
     return endpoint
@@ -293,7 +362,8 @@ _HEALTH = text(
            percentile_cont(0.95) WITHIN GROUP (ORDER BY a.duration_ms) AS p95_ms
     FROM attempts a
     JOIN deliveries d ON d.id = a.delivery_id AND d.org_id = a.org_id
-    WHERE a.org_id = :org_id AND a.started_at >= :since
+    JOIN endpoints e ON e.id = d.endpoint_id
+    WHERE a.org_id = :org_id AND a.started_at >= :since AND e.deleted_at IS NULL
     GROUP BY d.endpoint_id
     """
 )
@@ -302,11 +372,7 @@ _HEALTH = text(
 async def endpoint_health(
     session: AsyncSession, org_id: uuid.UUID, *, since: datetime
 ) -> list[EndpointHealth]:
-    """Success rate and 95th-percentile latency per endpoint since ``since``.
-
-    p95 means "95% of attempts were at least this fast": unlike an average, it
-    is not hidden by many quick responses when some are very slow.
-    """
+    """Success rate and 95th-percentile latency per active endpoint since ``since``."""
     rows = await session.execute(_HEALTH, {"org_id": org_id, "since": since})
     return [
         EndpointHealth(

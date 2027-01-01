@@ -189,6 +189,9 @@ class Settings(BaseSettings):
     )
     breaker_failure_threshold: int = Field(default=5, ge=1)
     breaker_cooldown_seconds: int = Field(default=60, ge=1)
+    endpoint_auto_disable_hours: float = Field(default=72.0, ge=0, le=8760)
+    endpoint_auto_disable_max_failures: int = Field(default=0, ge=0, le=100_000)
+    event_max_deliver_at_days: int = Field(default=30, ge=1, le=365)
 
     @property
     def cookies_are_secure(self) -> bool:

@@ -55,6 +55,9 @@ def build_processor(
         trusted_url_prefix=settings.receiver_url_prefix,
         only_trusted=settings.delivery_only_to_receiver,
         publisher=publisher,
+        auto_disable_hours=settings.endpoint_auto_disable_hours,
+        auto_disable_max_failures=settings.endpoint_auto_disable_max_failures,
+        alert_cooldown_seconds=settings.notification_alert_cooldown_seconds,
     )
 
 

@@ -52,6 +52,7 @@ _CLAIM = text(
             LIMIT 1
         ) head
         WHERE e.status = 'active'
+          AND e.deleted_at IS NULL
           AND (e.throttled_until IS NULL OR e.throttled_until <= now())
           AND (
               e.breaker_state = 'closed'

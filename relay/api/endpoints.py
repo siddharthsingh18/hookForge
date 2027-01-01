@@ -21,6 +21,8 @@ from relay.api.deps import (
 )
 from relay.core.logging import get_logger
 from relay.domain.enums import BreakerState, EndpointStatus
+from relay.domain.headers import InvalidCustomHeaderError, validate_custom_headers
+from relay.domain.matching import ENDPOINT_EVENT_PATTERN, EVENT_TYPE_PATTERN
 from relay.services import endpoints as endpoint_service
 from relay.services import events as event_service
 from relay.services.endpoints import Actor as ServiceActor
@@ -28,20 +30,37 @@ from relay.services.endpoints import Actor as ServiceActor
 router = APIRouter(prefix="/endpoints", tags=["endpoints"])
 log = get_logger("relay.endpoints")
 
-EventType = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9_.\-]{1,200}$")]
-EventTypes = Annotated[list[EventType], Field(max_length=100)]
+EventType = Annotated[str, StringConstraints(pattern=EVENT_TYPE_PATTERN)]
+EventPattern = Annotated[str, StringConstraints(pattern=ENDPOINT_EVENT_PATTERN)]
+EventTypes = Annotated[list[EventPattern], Field(max_length=100)]
 Url = Annotated[str, StringConstraints(min_length=1, max_length=2048, strip_whitespace=True)]
 Description = Annotated[str, StringConstraints(max_length=500, strip_whitespace=True)]
 RateLimit = Annotated[int, Field(ge=1, le=10_000)]
+
+
+def _parse_custom_headers(headers: dict[str, str] | None) -> dict[str, str] | None:
+    if headers is None:
+        return None
+    try:
+        return validate_custom_headers(headers)
+    except InvalidCustomHeaderError as exc:
+        raise ValueError(str(exc)) from exc
 
 
 class CreateEndpointRequest(BaseModel):
     url: Url
     description: Description = ""
     event_types: EventTypes = Field(
-        default_factory=list, description="Event types to receive. Empty means all."
+        default_factory=list,
+        description="Event types (supports '*' wildcards). Empty means all.",
     )
+    custom_headers: dict[str, str] = Field(default_factory=dict)
     rate_limit_per_sec: RateLimit | None = None
+
+    def model_post_init(self, __context: object) -> None:
+        cleaned = _parse_custom_headers(self.custom_headers)
+        if cleaned is not None:
+            self.custom_headers = cleaned
 
 
 class UpdateEndpointRequest(BaseModel):
@@ -52,7 +71,12 @@ class UpdateEndpointRequest(BaseModel):
     url: Url | None = None
     description: Description | None = None
     event_types: EventTypes | None = None
+    custom_headers: dict[str, str] | None = None
     rate_limit_per_sec: RateLimit | None = None
+
+    def model_post_init(self, __context: object) -> None:
+        if self.custom_headers is not None:
+            self.custom_headers = _parse_custom_headers(self.custom_headers)
 
 
 class EndpointOut(BaseModel):
@@ -62,9 +86,12 @@ class EndpointOut(BaseModel):
     url: str
     description: str
     event_types: list[str]
+    custom_headers: dict[str, str] = Field(default_factory=dict)
     status: EndpointStatus
     rate_limit_per_sec: int | None
     breaker_state: BreakerState
+    disabled_at: datetime | None = None
+    disabled_reason: str | None = None
     created_at: datetime
     updated_at: datetime
 
@@ -108,6 +135,7 @@ async def create_endpoint(
         url=body.url,
         description=body.description,
         event_types=body.event_types,
+        custom_headers=body.custom_headers,
         rate_limit_per_sec=body.rate_limit_per_sec,
         settings=settings,
         box=box,
@@ -187,7 +215,7 @@ async def update_endpoint(
     # exclude_unset: "field not sent" (leave alone) differs from "sent as null"
     # (clear it), which matters for rate_limit_per_sec.
     changes = body.model_dump(exclude_unset=True)
-    for required in ("url", "description", "event_types"):
+    for required in ("url", "description", "event_types", "custom_headers"):
         if required in changes and changes[required] is None:
             del changes[required]
     endpoint = await endpoint_service.update_endpoint(
@@ -226,9 +254,11 @@ async def pause_endpoint(
 
 
 @router.post("/{endpoint_id}/resume")
+@router.post("/{endpoint_id}/enable")
 async def resume_endpoint(
     endpoint_id: uuid.UUID, context: EndpointWriteActorDep, session: SessionDep
 ) -> EndpointOut:
+    """Re-enable or resume an endpoint, resetting breaker and auto-disable state."""
     endpoint = await endpoint_service.set_status(
         session, _actor(context), endpoint_id, EndpointStatus.ACTIVE
     )

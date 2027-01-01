@@ -100,6 +100,23 @@ async def replay_delivery(
     actor_user_id: uuid.UUID,
     now: datetime,
 ) -> Delivery:
+    # Cannot replay deliveries belonging to a soft-deleted endpoint.
+    target = (
+        await session.execute(
+            select(Delivery.status, Endpoint.deleted_at)
+            .join(Endpoint, Endpoint.id == Delivery.endpoint_id)
+            .where(Delivery.id == delivery_id, Delivery.org_id == org_id)
+        )
+    ).first()
+    if target is None:
+        raise AppError(404, "delivery_not_found", "No such delivery.")
+    if target.deleted_at is not None:
+        raise AppError(
+            409,
+            "endpoint_deleted",
+            "Deliveries for a deleted endpoint cannot be replayed.",
+        )
+
     # The status check is in the UPDATE itself, so a delivery that a worker picks
     # up at this very moment cannot also be reset by us.
     replayed = (
@@ -187,7 +204,7 @@ async def replay_matching(
             await session.execute(
                 select(Delivery.id, Delivery.endpoint_id, Endpoint.rate_limit_per_sec)
                 .join(Endpoint, Endpoint.id == Delivery.endpoint_id)
-                .where(*_conditions(org_id, filters))
+                .where(*_conditions(org_id, filters), Endpoint.deleted_at.is_(None))
                 .order_by(Delivery.created_at, Delivery.id)
                 .limit(chunk_size)
                 .with_for_update(of=Delivery, skip_locked=True)
