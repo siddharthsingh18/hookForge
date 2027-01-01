@@ -90,9 +90,16 @@ class User(Base):
     # effectively case-insensitive.
     email: Mapped[str] = mapped_column(String(320), unique=True)
     password_hash: Mapped[str] = mapped_column(Text)
+    token_version: Mapped[int] = mapped_column(server_default="1")
+    email_verified_at: Mapped[datetime | None]
+    mfa_enabled: Mapped[bool] = mapped_column(server_default="false")
+    mfa_secret_encrypted: Mapped[str | None] = mapped_column(Text)
     created_at: Mapped[CreatedAt]
 
-    __table_args__ = (CheckConstraint("email = lower(email)", name="email_lowercase"),)
+    __table_args__ = (
+        CheckConstraint("email = lower(email)", name="email_lowercase"),
+        CheckConstraint("token_version >= 1", name="token_version_positive"),
+    )
 
 
 class Membership(Base):
@@ -147,9 +154,22 @@ class ApiKey(Base):
     # SHA-256 of the full key. Keys are long random strings, so a fast hash is
     # safe here (unlike passwords) and keeps authentication cheap.
     key_hash: Mapped[str] = mapped_column(String(64), unique=True)
+    expires_at: Mapped[datetime | None]
+    scopes: Mapped[list[str]] = mapped_column(ARRAY(String(50)), server_default="{events:write}")
+    rate_limit_per_sec: Mapped[int | None]
+    allowed_cidrs: Mapped[list[str] | None] = mapped_column(ARRAY(String(64)))
     last_used_at: Mapped[datetime | None]
     revoked_at: Mapped[datetime | None]
     created_at: Mapped[CreatedAt]
+
+    __table_args__ = (
+        CheckConstraint("cardinality(scopes) >= 1", name="scopes_non_empty"),
+        CheckConstraint(
+            "rate_limit_per_sec IS NULL OR rate_limit_per_sec > 0",
+            name="rate_limit_positive",
+        ),
+        Index("ix_api_keys_expires_at", "expires_at"),
+    )
 
 
 class RefreshToken(Base):
@@ -172,6 +192,59 @@ class RefreshToken(Base):
     created_at: Mapped[CreatedAt]
 
     __table_args__ = (Index("ix_refresh_tokens_expires_at", "expires_at"),)
+
+
+class RevokedAccessToken(Base):
+    """Explicitly revoked JWT ``jti`` values (until the token would expire anyway)."""
+
+    __tablename__ = "revoked_access_tokens"
+
+    jti: Mapped[uuid.UUID] = mapped_column(primary_key=True)
+    expires_at: Mapped[datetime]
+    revoked_at: Mapped[datetime] = mapped_column(server_default=func.now())
+
+    __table_args__ = (Index("ix_revoked_access_tokens_expires_at", "expires_at"),)
+
+
+class EmailVerificationToken(Base):
+    __tablename__ = "email_verification_tokens"
+
+    id: Mapped[UuidPk]
+    user_id: Mapped[uuid.UUID] = mapped_column(_fk("users.id"), index=True)
+    email: Mapped[str] = mapped_column(String(320))
+    token_hash: Mapped[str] = mapped_column(String(64), unique=True)
+    expires_at: Mapped[datetime]
+    used_at: Mapped[datetime | None]
+    created_at: Mapped[CreatedAt]
+
+    __table_args__ = (Index("ix_email_verification_tokens_expires_at", "expires_at"),)
+
+
+class PasswordResetToken(Base):
+    __tablename__ = "password_reset_tokens"
+
+    id: Mapped[UuidPk]
+    user_id: Mapped[uuid.UUID] = mapped_column(_fk("users.id"), index=True)
+    token_hash: Mapped[str] = mapped_column(String(64), unique=True)
+    expires_at: Mapped[datetime]
+    used_at: Mapped[datetime | None]
+    created_at: Mapped[CreatedAt]
+
+    __table_args__ = (Index("ix_password_reset_tokens_expires_at", "expires_at"),)
+
+
+class MfaRecoveryCode(Base):
+    __tablename__ = "mfa_recovery_codes"
+
+    id: Mapped[UuidPk]
+    user_id: Mapped[uuid.UUID] = mapped_column(_fk("users.id"), index=True)
+    code_hash: Mapped[str] = mapped_column(String(64))
+    used_at: Mapped[datetime | None]
+    created_at: Mapped[CreatedAt]
+
+    __table_args__ = (
+        UniqueConstraint("user_id", "code_hash", name="uq_mfa_recovery_codes_user_id_code_hash"),
+    )
 
 
 # ------------------------------------------------------------------- endpoints

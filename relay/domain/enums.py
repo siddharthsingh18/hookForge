@@ -13,6 +13,13 @@ class Role(StrEnum):
     VIEWER = "viewer"
 
 
+class ApiKeyScope(StrEnum):
+    EVENTS_WRITE = "events:write"
+    EVENTS_READ = "events:read"
+    ENDPOINTS_READ = "endpoints:read"
+    ENDPOINTS_WRITE = "endpoints:write"
+
+
 class EndpointStatus(StrEnum):
     ACTIVE = "active"
     PAUSED = "paused"  # paused by the customer
