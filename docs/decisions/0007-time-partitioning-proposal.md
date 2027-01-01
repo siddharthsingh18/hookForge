@@ -61,6 +61,18 @@ Because `UNIQUE (org_id, idempotency_key)` cannot span partitions in PostgreSQL 
 4. **Cutover:** Inside a brief transaction (`SET LOCAL lock_timeout = '2s'`), acquire `ACCESS EXCLUSIVE` on the three tables, drain any remaining delta, swap names (`ALTER TABLE events RENAME TO events_old; ALTER TABLE events_p RENAME TO events; ...`), and drop dual-write triggers.
 5. **Rollback:** Keep `events_old`, `deliveries_old`, `attempts_old` read-only (or reverse-synced via trigger for a short bake window) so renaming back reverses the cutover cleanly.
 
+## Measurable Trigger Thresholds (When to Implement)
+
+Do **not** pay the schema/operational complexity of declarative partitioning while single tables fit comfortably in memory and autovacuum keeps up. Implement ADR 0007 only when any **two** operational thresholds (or any single hard saturation threshold) are observed consistently over 7 days:
+
+| Signal | Where to measure | Trigger threshold |
+|---|---|---|
+| **Combined hot table + index size** | `pg_total_relation_size('events') + pg_total_relation_size('deliveries') + pg_total_relation_size('attempts')` | Exceeds **`50 GB`** or **`2×` PostgreSQL `shared_buffers`** (index working set spills heavily to disk) |
+| **Retention batch `DELETE` duration** | `MaintenanceWorker` structured logs / DB statement duration (`relay/services/retention.py`) | Daily batched `DELETE` loop runs **`> 30 min/day`** or falls behind daily ingest churn (`rows inserted/day > rows deleted/day`) |
+| **Autovacuum / dead-tuple bloat** | `pg_stat_user_tables` (`n_dead_tup / n_live_tup`) & `pgstattuple` on `deliveries` / `attempts` | Dead tuples consistently **`> 25–30%`** or partial queue index (`deliveries_due`) bloat degrades sequential/index scan efficiency |
+| **Worker claim latency** | Worker `claim_due` query timing / `pg_stat_statements` | `p95` `claim_due` execution exceeds **`25 ms`** under normal load despite up-to-date `ANALYZE` statistics |
+| **Retention IOPS / WAL pressure** | Cloud DB IOPS & WAL generation metrics during maintenance window | Retention deletes consume **`> 35–40%`** of provisioned storage IOPS or cause measurable ingest/delivery `p95` spikes |
+
 ## Consequences
 
 - **Easier:** Retention drops old weeks/months in milliseconds with zero table bloat; active queue/explorer indexes stay small.
