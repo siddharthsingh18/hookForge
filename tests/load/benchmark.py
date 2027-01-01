@@ -177,7 +177,7 @@ async def _setup_org_and_key(
 
 
 async def bench_ingest(
-    *, cache_ttl: int, total_events: int, concurrency: int, batch_size: int = 1
+    *, cache_ttl: int, total_events: int, concurrency: int, batch_size: int = 1, fanout: int = 1
 ) -> dict[str, Any]:
     settings = make_settings(
         api_key_cache_ttl_seconds=cache_ttl,
@@ -201,11 +201,12 @@ async def bench_ingest(
         app.router.lifespan_context(app),
         AsyncClient(transport=ASGITransport(app=app), base_url="http://bench") as client,
     ):
+        urls = [f"http://127.0.0.1:65535/unused/{idx}" for idx in range(fanout)]
         api_key = await _setup_org_and_key(
             client,
-            f"ingest-{cache_ttl}-{batch_size}@example.com",
+            f"ingest-{cache_ttl}-{batch_size}-{fanout}@example.com",
             "Ingest Bench",
-            ["http://127.0.0.1:65535/unused"],
+            urls,
         )
         headers = {"Authorization": f"Bearer {api_key}"}
 
@@ -260,6 +261,7 @@ async def bench_ingest(
         "events": batches * batch_size,
         "requests": batches,
         "batch_size": batch_size,
+        "fanout": fanout,
         "concurrency": concurrency,
         "cache_ttl_s": cache_ttl,
         "elapsed_s": round(elapsed, 3),
@@ -556,6 +558,12 @@ async def run_all() -> dict[str, Any]:
     ingest_batch = await bench_ingest(
         cache_ttl=60, total_events=2500, concurrency=10, batch_size=50
     )
+    ingest_batch_matrix = [
+        await bench_ingest(
+            cache_ttl=60, total_events=b * 30, concurrency=10, batch_size=b, fanout=f
+        )
+        for b, f in ((10, 1), (50, 1), (100, 1), (50, 5), (50, 10))
+    ]
     delivery_pooled = await bench_delivery_and_sql(total_deliveries=1000, max_keepalive=20)
     delivery_no_keepalive = await bench_delivery_and_sql(total_deliveries=1000, max_keepalive=0)
     fairness = await bench_noisy_tenant_fairness()
@@ -563,6 +571,7 @@ async def run_all() -> dict[str, Any]:
         "ingest_single_uncached": ingest_uncached,
         "ingest_single_cached": ingest_cached,
         "ingest_batch_50": ingest_batch,
+        "ingest_batch_matrix": ingest_batch_matrix,
         "delivery_no_keepalive": delivery_no_keepalive,
         "delivery_pooled": delivery_pooled,
         "noisy_tenant_fairness": fairness,
