@@ -1,10 +1,32 @@
 /** Shapes returned by the Relay API. They mirror the backend's response models. */
 
 export type Role = "owner" | "developer" | "viewer";
+export type ApiKeyScope = "events:write" | "events:read" | "endpoints:read" | "endpoints:write";
+export type PlanTier = "free" | "pro" | "enterprise";
 
 export interface User {
   id: string;
   email: string;
+  email_verified?: boolean;
+  mfa_enabled?: boolean;
+}
+
+export interface MfaChallenge {
+  mfa_required: true;
+  mfa_token: string;
+}
+
+export interface MfaSetup {
+  secret: string;
+  otpauth_uri: string;
+}
+
+export interface MfaRecoveryCodes {
+  recovery_codes: string[];
+}
+
+export interface StatusOut {
+  status: string;
 }
 
 export interface Organization {
@@ -26,9 +48,12 @@ export interface Endpoint {
   url: string;
   description: string;
   event_types: string[];
+  custom_headers?: Record<string, string>;
   status: EndpointStatus;
   rate_limit_per_sec: number | null;
   breaker_state: BreakerState;
+  disabled_at?: string | null;
+  disabled_reason?: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -54,6 +79,10 @@ export interface ApiKey {
   id: string;
   name: string;
   prefix: string;
+  scopes?: ApiKeyScope[];
+  expires_at?: string | null;
+  rate_limit_per_sec?: number | null;
+  allowed_cidrs?: string[] | null;
   last_used_at: string | null;
   revoked_at: string | null;
   created_at: string;
@@ -194,4 +223,39 @@ export interface Overview {
   successes: number;
   success_rate: number | null;
   p95_ms: number | null;
+}
+
+export interface AuditLog {
+  id: string;
+  org_id: string;
+  actor_user_id: string | null;
+  action: string;
+  target_type: string;
+  target_id: string;
+  at: string;
+  details: Record<string, unknown>;
+}
+
+export interface UsageLimits {
+  monthly_events: number;
+  max_endpoints: number;
+  retention_days: number;
+  audit_retention_days: number;
+}
+
+export interface UsageCounters {
+  events_ingested: number;
+  deliveries_created: number;
+  deliveries_succeeded: number;
+  deliveries_failed: number;
+  attempts_made: number;
+  active_endpoints: number;
+}
+
+export interface MonthlyUsage {
+  plan: PlanTier;
+  period_start: string;
+  period_end: string;
+  limits: UsageLimits;
+  usage: UsageCounters;
 }

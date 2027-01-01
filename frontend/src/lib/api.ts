@@ -91,8 +91,8 @@ function buildUrl(path: string, query: RequestOptions["query"]): string {
   return suffix ? `${path}?${suffix}` : path;
 }
 
-async function send(path: string, options: RequestOptions): Promise<Response> {
-  const headers: Record<string, string> = { Accept: "application/json" };
+async function send(path: string, options: RequestOptions, accept = "application/json"): Promise<Response> {
+  const headers: Record<string, string> = { Accept: accept };
   if (options.body !== undefined) headers["Content-Type"] = "application/json";
   const orgId = getCurrentOrgId();
   if (orgId) headers["X-Org-ID"] = orgId;
@@ -108,15 +108,52 @@ async function send(path: string, options: RequestOptions): Promise<Response> {
   }
 }
 
-export async function api<T>(path: string, options: RequestOptions = {}): Promise<T> {
+export async function apiResult<T>(
+  path: string,
+  options: RequestOptions = {},
+): Promise<{ status: number; data: T }> {
   let response = await send(path, options);
 
   if (response.status === 401 && !options.skipRefresh && (await refreshSession())) {
     response = await send(path, options);
   }
   if (!response.ok) throw await toApiError(response);
-  if (response.status === 204) return undefined as T;
-  return (await response.json()) as T;
+  if (response.status === 204) return { status: 204, data: undefined as T };
+  return { status: response.status, data: (await response.json()) as T };
+}
+
+export async function api<T>(path: string, options: RequestOptions = {}): Promise<T> {
+  return (await apiResult<T>(path, options)).data;
+}
+
+export async function downloadFile(
+  path: string,
+  options: Pick<RequestOptions, "query"> & { accept?: string; fallbackFilename: string },
+): Promise<void> {
+  const reqOpts: RequestOptions = { query: options.query };
+  const accept = options.accept ?? "*/*";
+  let response = await send(path, reqOpts, accept);
+  if (response.status === 401 && (await refreshSession())) {
+    response = await send(path, reqOpts, accept);
+  }
+  if (!response.ok) throw await toApiError(response);
+
+  const blob = await response.blob();
+  const disposition = response.headers.get("Content-Disposition") ?? "";
+  const match = /filename="([^"]+)"/.exec(disposition);
+  const filename = match?.[1] ?? options.fallbackFilename;
+
+  const url = URL.createObjectURL(blob);
+  try {
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = filename;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+  } finally {
+    URL.revokeObjectURL(url);
+  }
 }
 
 /** A message fit to show to a person, whatever was thrown. */

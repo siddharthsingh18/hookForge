@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { fakeApi } from "../test/helpers";
-import { ApiError, api, errorMessage, fieldErrors, setCurrentOrgId } from "./api";
+import { ApiError, api, apiResult, downloadFile, errorMessage, fieldErrors, setCurrentOrgId } from "./api";
 
 describe("api", () => {
   it("returns the parsed body of a successful response", async () => {
@@ -160,5 +160,56 @@ describe("error helpers", () => {
       "Already registered.",
     );
     expect(errorMessage("weird")).toBe("Something went wrong.");
+  });
+});
+
+describe("apiResult and downloadFile", () => {
+  it("returns HTTP status along with parsed payload", async () => {
+    fakeApi({
+      "POST /v1/auth/login": { status: 202, body: { mfa_required: true, mfa_token: "tok-1" } },
+    });
+
+    await expect(
+      apiResult("/v1/auth/login", { method: "POST", body: {}, skipRefresh: true }),
+    ).resolves.toEqual({ status: 202, data: { mfa_required: true, mfa_token: "tok-1" } });
+  });
+
+  it("attaches X-Org-ID and triggers a Blob download", async () => {
+    setCurrentOrgId("org-7");
+    const createObjectUrl = vi.fn(() => "blob:test-url");
+    const revokeObjectUrl = vi.fn();
+    vi.stubGlobal("URL", {
+      ...URL,
+      createObjectURL: createObjectUrl,
+      revokeObjectURL: revokeObjectUrl,
+    });
+    const anchorClick = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
+    const fetchMock = vi.fn(
+      async () =>
+        new Response("id,action\n1,test\n", {
+          status: 200,
+          headers: {
+            "Content-Type": "text/csv",
+            "Content-Disposition": 'attachment; filename="audit-logs.csv"',
+          },
+        }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    try {
+      await downloadFile("/v1/audit-logs", {
+        query: { format: "csv" },
+        fallbackFilename: "fallback.csv",
+      });
+      expect(anchorClick).toHaveBeenCalledTimes(1);
+    } finally {
+      anchorClick.mockRestore();
+    }
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const [, init] = fetchMock.mock.calls[0] as unknown as [string, RequestInit];
+    expect((init.headers as Record<string, string>)["X-Org-ID"]).toBe("org-7");
+    expect(createObjectUrl).toHaveBeenCalledTimes(1);
+    expect(revokeObjectUrl).toHaveBeenCalledWith("blob:test-url");
   });
 });
