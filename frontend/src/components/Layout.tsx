@@ -19,6 +19,8 @@ const TABS: { to: string; label: string }[][] = [
   [
     { to: "/receivers", label: "Test receivers" },
     { to: "/api-keys", label: "API keys" },
+    { to: "/audit-logs", label: "Audit log" },
+    { to: "/usage", label: "Usage" },
     { to: "/team", label: "Team" },
   ],
 ];

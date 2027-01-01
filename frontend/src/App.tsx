@@ -4,6 +4,7 @@ import { Layout } from "./components/Layout";
 import { ErrorState, LoadingState } from "./components/ui";
 import { AccountPage } from "./pages/AccountPage";
 import { ApiKeysPage } from "./pages/ApiKeysPage";
+import { AuditLogsPage } from "./pages/AuditLogsPage";
 import {
   ForgotPasswordPage,
   LoginPage,
@@ -19,6 +20,7 @@ import { LivePage } from "./pages/LivePage";
 import { OverviewPage } from "./pages/OverviewPage";
 import { ReceiversPage } from "./pages/ReceiversPage";
 import { TeamPage } from "./pages/TeamPage";
+import { UsagePage } from "./pages/UsagePage";
 
 /** Where someone lands right after logging in: back on the invitation they came
  *  to accept, or on the dashboard. */
@@ -80,6 +82,8 @@ export function App() {
                 <Route path="/live" element={<LivePage />} />
                 <Route path="/receivers" element={<ReceiversPage />} />
                 <Route path="/api-keys" element={<ApiKeysPage />} />
+                <Route path="/audit-logs" element={<AuditLogsPage />} />
+                <Route path="/usage" element={<UsagePage />} />
                 <Route path="/team" element={<TeamPage />} />
                 <Route path="/account" element={<AccountPage />} />
                 <Route path="*" element={<Navigate to="/overview" replace />} />

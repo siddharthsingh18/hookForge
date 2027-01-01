@@ -441,8 +441,8 @@ function InvitationsCard() {
               secret={invitationLink(created.token)}
             />
             <p className="mt-4 text-sm text-fg-2">
-              Relay does not send email. Send this link to {created.email} yourself. It works once,
-              only for that address, until {fullDate(created.expires_at)}.
+              An invitation email has been queued for {created.email}. You can also share this link
+              directly; it works once, only for that address, until {fullDate(created.expires_at)}.
             </p>
             <div className="mt-5 flex justify-end">
               <Button variant="primary" onClick={() => setCreated(null)}>
