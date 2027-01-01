@@ -14,6 +14,7 @@ from relay.domain.ssrf import (
     UnresolvableHostError,
     parse_target,
     resolve_and_check,
+    resolve_and_check_all,
 )
 
 policy = AddressPolicy()
@@ -288,3 +289,25 @@ async def test_development_mode_reaches_a_local_receiver() -> None:
 
     assert target.ip == "127.0.0.1"
     assert target.port == 9000
+
+
+async def test_resolve_and_check_all_returns_deduped_vetted_ips_and_blocks_mixed_hosts() -> None:
+    targets = await resolve_and_check_all(
+        "https://dual.example.com/hook",
+        policy,
+        resolves_to("2606:4700:4700::1111", "93.184.216.34", "93.184.216.34"),
+        require_https=True,
+    )
+
+    assert targets == (
+        ResolvedTarget("https", "dual.example.com", 443, "2606:4700:4700::1111"),
+        ResolvedTarget("https", "dual.example.com", 443, "93.184.216.34"),
+    )
+
+    with pytest.raises(BlockedAddressError):
+        await resolve_and_check_all(
+            "https://mixed.example.com/hook",
+            policy,
+            resolves_to("93.184.216.34", "127.0.0.1"),
+            require_https=True,
+        )
