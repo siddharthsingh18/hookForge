@@ -45,3 +45,43 @@ groups:
           summary: "{{ $labels.job }} is not answering Prometheus"
           description: "{{ $labels.instance }} has been unreachable for 2 minutes."
           runbook: docs/runbooks/queue-lag.md
+
+      # The dedicated queue collector failed to snapshot PostgreSQL.
+      - alert: RelayCollectorDown
+        expr: relay_collector_up == 0
+        for: 2m
+        labels:
+          severity: page
+        annotations:
+          summary: "Queue metrics collector cannot query PostgreSQL"
+          description: >-
+            relay_collector_up has been 0 for 2 minutes. Queue depth and lag
+            gauges may be stale.
+          runbook: docs/runbooks/queue-lag.md
+
+      # Sudden spike in auto-disabled endpoints often indicates an egress issue
+      # or widespread customer webhook misconfiguration.
+      - alert: RelayEndpointsAutoDisabledSpike
+        expr: sum(increase(relay_endpoints_auto_disabled_total[15m])) >= 5
+        for: 5m
+        labels:
+          severity: notify
+        annotations:
+          summary: "{{ $value | printf \"%.0f\" }} endpoint(s) auto-disabled recently"
+          description: >-
+            At least 5 webhook endpoints were auto-disabled over 15 minutes
+            due to 410 Gone responses or prolonged delivery failures.
+          runbook: docs/runbooks/endpoint-failing.md
+
+      # Frequent lease recoveries indicate worker crashes or OOM kills mid-delivery.
+      - alert: RelayLeaseRecoverySpike
+        expr: sum(rate(relay_leases_recovered_total[5m])) > 0.1
+        for: 5m
+        labels:
+          severity: notify
+        annotations:
+          summary: "Expired delivery leases are being recovered frequently"
+          description: >-
+            Workers are recovering expired in-flight leases, indicating worker
+            restarts, OOMs, or delivery stalls longer than the lease window.
+          runbook: docs/runbooks/queue-lag.md
