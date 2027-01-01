@@ -80,3 +80,40 @@ def test_keyring_settings_build_secret_box_and_reject_dev_key_in_production() ->
 
     with pytest.raises(DecryptionError):
         box.decrypt(legacy_dev_token, context="ep-1")
+
+
+def test_metrics_settings_fail_closed_validation() -> None:
+    with pytest.raises(ValidationError, match="RELAY_METRICS_AUTH_TOKEN"):
+        Settings.model_validate({"metrics_auth_token": "   "})
+
+    with pytest.raises(ValidationError, match="RELAY_METRICS_ALLOW_CIDRS"):
+        Settings.model_validate({"metrics_allow_cidrs": ["0.0.0.0/0"]})
+
+    with pytest.raises(ValidationError, match="RELAY_METRICS_ALLOW_CIDRS"):
+        Settings.model_validate({"metrics_allow_cidrs": ["::/0"]})
+
+    with pytest.raises(ValidationError, match="RELAY_METRICS_PUBLIC"):
+        Settings.model_validate(
+            {
+                "environment": "production",
+                "jwt_secret": "x" * 40,
+                "encryption_key": base64_key(),
+                "metrics_public": True,
+            }
+        )
+
+    with pytest.raises(ValidationError, match="RELAY_METRICS_AUTH_TOKEN"):
+        Settings.model_validate(
+            {
+                "environment": "production",
+                "jwt_secret": "x" * 40,
+                "encryption_key": base64_key(),
+                "metrics_auth_token": "short-token",
+            }
+        )
+
+
+def base64_key() -> str:
+    import base64
+
+    return base64.b64encode(b"k" * 32).decode()

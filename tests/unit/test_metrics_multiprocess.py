@@ -106,3 +106,70 @@ def test_importing_metrics_creates_missing_multiproc_dir(tmp_path: Path) -> None
     )
     assert proc.returncode == 0, proc.stderr
     assert mp_dir.is_dir()
+
+
+def test_worker_metrics_server_fails_closed_and_enforces_cidr_plus_bearer() -> None:
+    import base64
+
+    import httpx
+
+    from relay.core.config import Settings
+    from relay.core.metrics import start_metrics_wsgi_server
+
+    prod_key = base64.b64encode(b"m" * 32).decode()
+    prod_base = {
+        "environment": "production",
+        "jwt_secret": "x" * 40,
+        "encryption_key": prod_key,
+    }
+
+    closed = start_metrics_wsgi_server(0, Settings.model_validate(prod_base), host="127.0.0.1")
+    try:
+        r = httpx.get(f"http://127.0.0.1:{closed.server_port}/metrics")
+        assert r.status_code == 404
+    finally:
+        closed.shutdown()
+        closed.server_close()
+
+    token_and_cidr = Settings.model_validate(
+        {
+            **prod_base,
+            "metrics_auth_token": "prom-scrape-secret-token",
+            "metrics_allow_cidrs": ["127.0.0.1/32"],
+        }
+    )
+    authed = start_metrics_wsgi_server(0, token_and_cidr, host="127.0.0.1")
+    try:
+        base_url = f"http://127.0.0.1:{authed.server_port}"
+        assert httpx.get(f"{base_url}/other").status_code == 404
+        unauth = httpx.get(f"{base_url}/metrics")
+        assert unauth.status_code == 401
+        assert unauth.headers.get("WWW-Authenticate") == "Bearer"
+        bad = httpx.get(f"{base_url}/metrics", headers={"Authorization": "Bearer wrong"})
+        assert bad.status_code == 401
+        ok = httpx.get(
+            f"{base_url}/metrics",
+            headers={"Authorization": "Bearer prom-scrape-secret-token"},
+        )
+        assert ok.status_code == 200
+    finally:
+        authed.shutdown()
+        authed.server_close()
+
+    wrong_cidr = Settings.model_validate(
+        {
+            **prod_base,
+            "metrics_auth_token": "prom-scrape-secret-token",
+            "metrics_allow_cidrs": ["10.99.0.0/16"],
+        }
+    )
+    blocked = start_metrics_wsgi_server(0, wrong_cidr, host="127.0.0.1")
+    try:
+        denied = httpx.get(
+            f"http://127.0.0.1:{blocked.server_port}/metrics",
+            headers={"Authorization": "Bearer prom-scrape-secret-token"},
+        )
+        assert denied.status_code == 404
+    finally:
+        blocked.shutdown()
+        blocked.server_close()

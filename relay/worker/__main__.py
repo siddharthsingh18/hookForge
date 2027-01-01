@@ -4,7 +4,6 @@ import asyncio
 import contextlib
 from datetime import timedelta
 
-from prometheus_client import start_http_server
 from redis.asyncio import Redis
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -12,7 +11,11 @@ from relay.core.config import Settings, get_settings
 from relay.core.email import build_email_sender
 from relay.core.live import LivePublisher
 from relay.core.logging import configure_logging
-from relay.core.metrics import build_scrape_registry, mark_process_dead, prepare_multiproc_dir
+from relay.core.metrics import (
+    mark_process_dead,
+    prepare_multiproc_dir,
+    start_metrics_wsgi_server,
+)
 from relay.core.redis import create_redis
 from relay.core.redis_rate_limit import RedisRateLimiter
 from relay.core.telemetry import configure_tracing, instrument_engine, instrument_http_client
@@ -132,10 +135,11 @@ async def _main(settings: Settings) -> None:
         batch_size=settings.email_outbox_batch_size,
         max_attempts=settings.email_outbox_max_attempts,
     )
+    metrics_server = None
     if settings.worker_metrics_port:
         prepare_multiproc_dir(settings.prometheus_multiproc_dir)
-        # A tiny HTTP server on its own thread, for Prometheus to scrape.
-        start_http_server(settings.worker_metrics_port, registry=build_scrape_registry())
+        # A tiny authenticated HTTP server on its own thread, for Prometheus to scrape.
+        metrics_server = start_metrics_wsgi_server(settings.worker_metrics_port, settings)
 
     def stop() -> None:
         worker.request_stop()
@@ -154,6 +158,9 @@ async def _main(settings: Settings) -> None:
             email_outbox_worker.run(),
         )
     finally:
+        if metrics_server is not None:
+            metrics_server.shutdown()
+            metrics_server.server_close()
         with contextlib.suppress(Exception):
             await usage.flush_usage(sessions, redis)
         await sender.aclose()

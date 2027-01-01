@@ -9,6 +9,7 @@ from pydantic import ValidationError
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
+from relay.collector import create_collector_app
 from relay.core.config import DEV_ENCRYPTION_KEY, Settings
 from relay.core.crypto import SecretBox
 from relay.db.models import EndpointSecret
@@ -233,3 +234,81 @@ async def test_docs_openapi_and_metrics_are_disabled_or_protected_in_production(
         assert bad.status_code == 401
         assert ok.status_code == 200
         assert "relay_events_ingested_total" in ok.text
+
+
+async def test_production_metrics_fail_closed_across_cidr_spoofing_and_collector() -> None:
+    prod_cidr_and_token = create_app(
+        make_settings(
+            environment="production",
+            jwt_secret="x" * 40,
+            encryption_key=KEY_K2,
+            metrics_auth_token="prom-scrape-secret-token",  # noqa: S106 - test fixture
+            metrics_allow_cidrs=["10.20.0.0/16"],
+            trusted_proxy_cidrs=["127.0.0.1/32"],
+        )
+    )
+    async with (
+        prod_cidr_and_token.router.lifespan_context(prod_cidr_and_token),
+        AsyncClient(
+            transport=ASGITransport(app=prod_cidr_and_token, client=("203.0.113.9", 12345)),
+            base_url="https://test",
+        ) as untrusted,
+    ):
+        # Spoofed X-Forwarded-For from an untrusted peer cannot satisfy CIDR allowlist.
+        spoofed = await untrusted.get(
+            "/metrics",
+            headers={
+                "Authorization": "Bearer prom-scrape-secret-token",
+                "X-Forwarded-For": "10.20.0.5",
+            },
+        )
+        assert spoofed.status_code == 404
+
+    prod_collector = create_collector_app(
+        make_settings(
+            environment="production",
+            jwt_secret="x" * 40,
+            encryption_key=KEY_K2,
+            collector_cache_seconds=0,
+        )
+    )
+    async with (
+        prod_collector.router.lifespan_context(prod_collector),
+        AsyncClient(
+            transport=ASGITransport(app=prod_collector),
+            base_url="https://collector",
+        ) as collector_client,
+    ):
+        assert (await collector_client.get("/metrics")).status_code == 404
+
+    prod_collector_authed = create_collector_app(
+        make_settings(
+            environment="production",
+            jwt_secret="x" * 40,
+            encryption_key=KEY_K2,
+            metrics_auth_token="prom-scrape-secret-token",  # noqa: S106 - test fixture
+            metrics_allow_cidrs=["10.20.0.0/16"],
+            trusted_proxy_cidrs=["127.0.0.1/32"],
+            collector_cache_seconds=0,
+        )
+    )
+    async with (
+        prod_collector_authed.router.lifespan_context(prod_collector_authed),
+        AsyncClient(
+            transport=ASGITransport(app=prod_collector_authed, client=("127.0.0.1", 12345)),
+            base_url="https://collector",
+        ) as collector_client,
+    ):
+        # Trusted proxy header identifies scraper in allowed CIDR, but bearer is still required.
+        assert (
+            await collector_client.get("/metrics", headers={"X-Forwarded-For": "10.20.0.7"})
+        ).status_code == 401
+        ok = await collector_client.get(
+            "/metrics",
+            headers={
+                "X-Forwarded-For": "10.20.0.7",
+                "Authorization": "Bearer prom-scrape-secret-token",
+            },
+        )
+        assert ok.status_code == 200
+        assert "relay_collector_up" in ok.text

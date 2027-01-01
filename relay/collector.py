@@ -19,7 +19,9 @@ from sqlalchemy import text
 from relay import __version__
 from relay.api.metrics import authorize_metrics
 from relay.core.config import Settings, get_settings
+from relay.core.errors import register_exception_handlers
 from relay.core.logging import configure_logging, get_logger
+from relay.core.middleware import RequestContextMiddleware, TrustedProxyMiddleware
 from relay.core.queue_collector import QueueSnapshot, QueueSnapshotCollector, fetch_queue_snapshot
 from relay.db.session import create_engine
 
@@ -72,6 +74,9 @@ def create_collector_app(settings: Settings | None = None) -> FastAPI:
         redoc_url=None,
         openapi_url=None,
     )
+    register_exception_handlers(app)
+    app.add_middleware(RequestContextMiddleware)
+    app.add_middleware(TrustedProxyMiddleware, trusted_cidrs=settings.trusted_proxy_cidrs)
 
     @app.get("/healthz", include_in_schema=False)
     async def healthz() -> dict[str, str]:

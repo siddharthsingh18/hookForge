@@ -255,9 +255,11 @@ class Settings(BaseSettings):
 
     @property
     def metrics_are_public(self) -> bool:
+        if self.environment == "production":
+            return False
         if self.metrics_public is not None:
             return self.metrics_public
-        return self.environment != "production"
+        return True
 
     @property
     def metrics_should_include_queue_gauges(self) -> bool:
@@ -349,10 +351,25 @@ class Settings(BaseSettings):
             normalized.append(str(net))
         return normalized
 
+    @field_validator("metrics_auth_token")
+    @classmethod
+    def _validate_metrics_auth_token(cls, value: SecretStr | None) -> SecretStr | None:
+        if value is None:
+            return None
+        if not value.get_secret_value().strip():
+            raise ValueError("RELAY_METRICS_AUTH_TOKEN cannot be empty or whitespace")
+        return value
+
     @field_validator("metrics_allow_cidrs")
     @classmethod
     def _validate_metrics_allow_cidrs(cls, value: list[str]) -> list[str]:
-        return [str(ipaddress.ip_network(entry, strict=False)) for entry in value]
+        normalized: list[str] = []
+        for entry in value:
+            net = ipaddress.ip_network(entry, strict=False)
+            if net.prefixlen == 0:
+                raise ValueError("RELAY_METRICS_ALLOW_CIDRS cannot contain catch-all /0 networks")
+            normalized.append(str(net))
+        return normalized
 
     @field_validator("encryption_keys", mode="before")
     @classmethod
@@ -420,6 +437,18 @@ class Settings(BaseSettings):
                 )
             if self.endpoints_allow_private_networks:
                 raise ValueError("RELAY_ENDPOINTS_ALLOW_PRIVATE_NETWORKS must be off in production")
+            if self.metrics_public is True:
+                raise ValueError(
+                    "RELAY_METRICS_PUBLIC cannot be enabled in production; "
+                    "configure RELAY_METRICS_AUTH_TOKEN or RELAY_METRICS_ALLOW_CIDRS"
+                )
+            if (
+                self.metrics_auth_token is not None
+                and len(self.metrics_auth_token.get_secret_value().strip()) < 16
+            ):
+                raise ValueError(
+                    "RELAY_METRICS_AUTH_TOKEN must be at least 16 characters in production"
+                )
         if len(self.demo_password.get_secret_value()) < 10:
             raise ValueError("RELAY_DEMO_PASSWORD must be at least 10 characters")
         if any(delay < 0 for delay in self.retry_schedule_seconds):

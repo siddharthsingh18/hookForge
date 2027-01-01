@@ -1,7 +1,5 @@
 """``GET /metrics`` for Prometheus."""
 
-import hmac
-import ipaddress
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, Request, Response
@@ -21,35 +19,21 @@ log = get_logger("relay.metrics")
 
 
 def authorize_metrics(request: Request, settings: Settings) -> None:
-    if settings.metrics_auth_token is not None:
-        scheme, _, token = request.headers.get("authorization", "").partition(" ")
-        expected = settings.metrics_auth_token.get_secret_value()
-        if (
-            scheme.lower() != "bearer"
-            or not token
-            or not hmac.compare_digest(token.strip(), expected)
-        ):
-            raise AppError(
-                401,
-                "not_authenticated",
-                "Metrics authentication required.",
-                headers={"WWW-Authenticate": "Bearer"},
-            )
-        return
-
-    if settings.metrics_are_public:
-        return
-
     client_host = request.client.host if request.client else None
-    if client_host and settings.metrics_allow_networks:
-        try:
-            client_ip = ipaddress.ip_address(client_host)
-            if any(client_ip in net for net in settings.metrics_allow_networks):
-                return
-        except ValueError:
-            pass
-
-    raise AppError(404, "not_found", "Not found.")
+    decision = metrics.metrics_access_decision(
+        client_host,
+        request.headers.get("authorization"),
+        settings,
+    )
+    if decision == 401:
+        raise AppError(
+            401,
+            "not_authenticated",
+            "Metrics authentication required.",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    if decision is not None:
+        raise AppError(404, "not_found", "Not found.")
 
 
 @router.get("/metrics", include_in_schema=False)

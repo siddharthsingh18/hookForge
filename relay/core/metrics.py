@@ -11,13 +11,32 @@ id or an organisation id in a label would create one time series per customer an
 overwhelm Prometheus; per-customer detail belongs in the database and the logs.
 """
 
+import hmac
+import ipaddress
+import json
 import os
+import socketserver
+import threading
+import wsgiref.simple_server
 from collections.abc import Iterable
 from pathlib import Path
+from typing import TYPE_CHECKING, Any, cast
 
-from prometheus_client import REGISTRY, CollectorRegistry, Counter, Histogram, multiprocess
+from prometheus_client import (
+    REGISTRY,
+    CollectorRegistry,
+    Counter,
+    Histogram,
+    make_wsgi_app,
+    multiprocess,
+)
 from prometheus_client.metrics_core import Metric
 from prometheus_client.registry import Collector
+
+if TYPE_CHECKING:
+    from _typeshed.wsgi import StartResponse, WSGIApplication
+
+    from relay.core.config import Settings
 
 
 def multiproc_dir() -> str | None:
@@ -161,3 +180,139 @@ def build_scrape_registry(*extra_collectors: Collector) -> CollectorRegistry:
     for collector in extra_collectors:
         registry.register(collector)
     return registry
+
+
+def _ip_in_allow_networks(
+    client_ip: ipaddress.IPv4Address | ipaddress.IPv6Address,
+    settings: "Settings",
+) -> bool:
+    candidates: list[ipaddress.IPv4Address | ipaddress.IPv6Address] = [client_ip]
+    if isinstance(client_ip, ipaddress.IPv6Address) and client_ip.ipv4_mapped is not None:
+        candidates.append(client_ip.ipv4_mapped)
+    return any(
+        candidate in net for candidate in candidates for net in settings.metrics_allow_networks
+    )
+
+
+def metrics_access_decision(
+    client_host: str | None,
+    authorization: str | None,
+    settings: "Settings",
+) -> int | None:
+    """Return ``None`` if metrics scraping is allowed, or HTTP error status (401/404).
+
+    Enforces fail-closed access in production: if neither ``metrics_auth_token`` nor
+    ``metrics_allow_cidrs`` is configured, requests receive ``404``. When both are
+    configured, both CIDR allowlist and bearer authentication must succeed.
+    """
+    if settings.metrics_allow_networks:
+        if not client_host:
+            return 404
+        try:
+            client_ip = ipaddress.ip_address(client_host)
+        except ValueError:
+            return 404
+        if not _ip_in_allow_networks(client_ip, settings):
+            return 404
+
+    if settings.metrics_auth_token is not None:
+        scheme, _, token = (authorization or "").strip().partition(" ")
+        expected = settings.metrics_auth_token.get_secret_value().strip()
+        supplied = token.strip()
+        if (
+            scheme.lower() != "bearer"
+            or not expected
+            or not supplied
+            or not hmac.compare_digest(supplied, expected)
+        ):
+            return 401
+        return None
+
+    if settings.metrics_allow_networks:
+        return None
+
+    if settings.metrics_are_public:
+        return None
+
+    return 404
+
+
+def _wsgi_error(
+    start_response: "StartResponse",
+    status: int,
+    code: str,
+    message: str,
+    *,
+    extra_headers: list[tuple[str, str]] | None = None,
+) -> list[bytes]:
+    status_line = f"{status} {'Unauthorized' if status == 401 else 'Not Found'}"
+    body = json.dumps({"error": {"code": code, "message": message}}).encode("utf-8")
+    headers = [
+        ("Content-Type", "application/json"),
+        ("Content-Length", str(len(body))),
+        *(extra_headers or []),
+    ]
+    start_response(status_line, headers)
+    return [body]
+
+
+class _ThreadingMetricsServer(socketserver.ThreadingMixIn, wsgiref.simple_server.WSGIServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+
+class _QuietMetricsHandler(wsgiref.simple_server.WSGIRequestHandler):
+    def log_message(self, format: str, *args: object) -> None:
+        return
+
+
+def make_protected_wsgi_metrics_app(
+    registry: CollectorRegistry,
+    settings: "Settings",
+) -> "WSGIApplication":
+    """Wrap Prometheus WSGI metrics output with fail-closed auth and CIDR checks."""
+    prom_app = make_wsgi_app(registry)
+
+    def app(environ: dict[str, Any], start_response: "StartResponse") -> Iterable[bytes]:
+        path = environ.get("PATH_INFO", "/")
+        if path not in ("/metrics", "/"):
+            return _wsgi_error(start_response, 404, "not_found", "Not found.")
+
+        decision = metrics_access_decision(
+            environ.get("REMOTE_ADDR"),
+            environ.get("HTTP_AUTHORIZATION"),
+            settings,
+        )
+        if decision == 401:
+            return _wsgi_error(
+                start_response,
+                401,
+                "not_authenticated",
+                "Metrics authentication required.",
+                extra_headers=[("WWW-Authenticate", "Bearer")],
+            )
+        if decision is not None:
+            return _wsgi_error(start_response, 404, "not_found", "Not found.")
+
+        return cast("Iterable[bytes]", prom_app(environ, start_response))
+
+    return app
+
+
+def start_metrics_wsgi_server(
+    port: int,
+    settings: "Settings",
+    *,
+    host: str = "0.0.0.0",  # noqa: S104 - Prometheus scrapes worker across container network
+) -> _ThreadingMetricsServer:
+    """Start the worker Prometheus HTTP server in a daemon thread with fail-closed auth."""
+    app = make_protected_wsgi_metrics_app(build_scrape_registry(), settings)
+    server = _ThreadingMetricsServer((host, port), _QuietMetricsHandler)
+    server.set_app(app)
+    thread = threading.Thread(
+        target=server.serve_forever,
+        name="relay-worker-metrics",
+        daemon=True,
+    )
+    thread.start()
+    return server
