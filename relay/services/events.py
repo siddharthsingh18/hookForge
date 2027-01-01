@@ -25,7 +25,9 @@ from redis.asyncio import Redis
 from redis.exceptions import RedisError
 from sqlalchemy import (
     CursorResult,
+    DateTime,
     String,
+    Uuid,
     bindparam,
     func,
     insert,
@@ -34,6 +36,7 @@ from sqlalchemy import (
     select,
     text,
 )
+from sqlalchemy.dialects.postgresql import ARRAY
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -45,6 +48,7 @@ from relay.core.redis_rate_limit import RedisRateLimiter
 from relay.core.telemetry import current_traceparent
 from relay.db.models import Delivery, Endpoint, Event
 from relay.domain.enums import EndpointStatus
+from relay.domain.matching import event_subscribed
 
 log = get_logger("relay.events")
 
@@ -323,27 +327,319 @@ async def create_event(
     return result
 
 
-async def create_events_batch(
+_EVENT_INSERT_CHUNK_SIZE = 1000
+_DELIVERY_INSERT_CHUNK_SIZE = 5000
+
+_BULK_INSERT_DELIVERIES = text(
+    """
+    INSERT INTO deliveries (org_id, event_id, endpoint_id, next_attempt_at)
+    SELECT :org_id,
+           u.event_id,
+           u.endpoint_id,
+           COALESCE(GREATEST(u.deliver_at, now()), now())
+    FROM unnest(
+        CAST(:event_ids AS uuid[]),
+        CAST(:endpoint_ids AS uuid[]),
+        CAST(:deliver_ats AS timestamptz[])
+    ) AS u(event_id, endpoint_id, deliver_at)
+    """
+).bindparams(
+    bindparam("org_id", type_=Uuid()),
+    bindparam("event_ids", type_=ARRAY(Uuid())),
+    bindparam("endpoint_ids", type_=ARRAY(Uuid())),
+    bindparam("deliver_ats", type_=ARRAY(DateTime(timezone=True))),
+)
+
+
+@dataclass(frozen=True, slots=True)
+class _BatchCandidate:
+    idx: int
+    event_id: uuid.UUID
+    item: BatchEventInput
+
+
+def _same_event_inputs(
+    existing: Event,
+    *,
+    event_type: str,
+    payload: dict[str, Any],
+    raw_payload: str | None,
+    deliver_at: datetime | None,
+) -> bool:
+    return (
+        existing.type == event_type
+        and existing.payload == payload
+        and existing.raw_payload == raw_payload
+        and existing.deliver_at == deliver_at
+    )
+
+
+def _event_from_inserted(
+    *,
+    event_id: uuid.UUID,
+    org_id: uuid.UUID,
+    item: BatchEventInput,
+    traceparent: str | None,
+    created_at: datetime,
+) -> Event:
+    return Event(
+        id=event_id,
+        org_id=org_id,
+        type=item.event_type,
+        payload=item.payload,
+        raw_payload=item.raw_payload,
+        deliver_at=item.deliver_at,
+        idempotency_key=item.idempotency_key,
+        traceparent=traceparent,
+        created_at=created_at,
+    )
+
+
+async def _load_receiving_endpoints(
+    session: AsyncSession, org_id: uuid.UUID
+) -> list[tuple[uuid.UUID, tuple[str, ...]]]:
+    rows = (
+        await session.execute(
+            select(Endpoint.id, Endpoint.event_types).where(
+                Endpoint.org_id == org_id,
+                Endpoint.deleted_at.is_(None),
+                Endpoint.status.in_(_RECEIVING_STATUSES),
+            )
+        )
+    ).all()
+    return [(row.id, tuple(row.event_types or ())) for row in rows]
+
+
+async def _bulk_insert_deliveries(
+    session: AsyncSession,
+    *,
+    org_id: uuid.UUID,
+    rows: Sequence[tuple[uuid.UUID, uuid.UUID, datetime | None]],
+) -> None:
+    for start in range(0, len(rows), _DELIVERY_INSERT_CHUNK_SIZE):
+        chunk = rows[start : start + _DELIVERY_INSERT_CHUNK_SIZE]
+        await session.execute(
+            _BULK_INSERT_DELIVERIES,
+            {
+                "org_id": org_id,
+                "event_ids": [row[0] for row in chunk],
+                "endpoint_ids": [row[1] for row in chunk],
+                "deliver_ats": [row[2] for row in chunk],
+            },
+        )
+
+
+async def _resolve_conflicting_keys(
+    session: AsyncSession,
+    *,
+    org_id: uuid.UUID,
+    keys: Sequence[str],
+) -> tuple[dict[str, Event], dict[uuid.UUID, int]]:
+    existing_rows = list(
+        await session.scalars(
+            select(Event).where(Event.org_id == org_id, Event.idempotency_key.in_(keys))
+        )
+    )
+    existing_by_key = {
+        ev.idempotency_key: ev for ev in existing_rows if ev.idempotency_key is not None
+    }
+    if not existing_by_key:
+        return {}, {}
+
+    existing_ids = [ev.id for ev in existing_by_key.values()]
+    counts_rows = (
+        await session.execute(
+            select(Delivery.event_id, func.count())
+            .where(Delivery.event_id.in_(existing_ids))
+            .group_by(Delivery.event_id)
+        )
+    ).all()
+    delivery_counts = {row.event_id: int(row[1]) for row in counts_rows}
+    return existing_by_key, delivery_counts
+
+
+def _resolve_duplicate_against_event(
+    item: BatchEventInput,
+    canonical: Event,
+    delivery_count: int,
+) -> BatchItemOutcome:
+    if not _same_event_inputs(
+        canonical,
+        event_type=item.event_type,
+        payload=item.payload,
+        raw_payload=item.raw_payload,
+        deliver_at=item.deliver_at,
+    ):
+        return BatchItemOutcome(
+            error=AppError(
+                409,
+                "idempotency_key_reused",
+                "This Idempotency-Key was already used with a different event.",
+                {"event_id": str(canonical.id)},
+            )
+        )
+    return BatchItemOutcome(
+        result=IngestResult(canonical, deliveries_created=delivery_count, replayed=True)
+    )
+
+
+async def _create_events_batch_bulk(
     session: AsyncSession,
     *,
     org_id: uuid.UUID,
     items: Sequence[BatchEventInput | AppError],
-    max_queued_deliveries: int = 0,
-) -> list[BatchItemOutcome]:
-    """Ingest a batch of validated events or per-item errors using savepoints."""
-    outcomes: list[BatchItemOutcome] = []
-    queued_so_far: int | None = (
-        await count_queued_deliveries_capped(session, org_id, max_queued_deliveries)
-        if max_queued_deliveries > 0
-        else None
-    )
-    created_count = 0
+    matched_endpoints: dict[int, list[uuid.UUID]],
+) -> tuple[list[BatchItemOutcome], int]:
+    """Fast O(1)-query batch ingest path when the batch cannot exceed the org queue cap."""
+    outcomes: list[BatchItemOutcome | None] = [None] * len(items)
+    traceparent = current_traceparent()
 
-    for item in items:
+    keyed_first: dict[str, _BatchCandidate] = {}
+    unkeyed: list[_BatchCandidate] = []
+    duplicates: list[tuple[int, BatchEventInput, str]] = []
+
+    for idx, item in enumerate(items):
+        if isinstance(item, AppError):
+            outcomes[idx] = BatchItemOutcome(error=item)
+            continue
+        if item.idempotency_key is None:
+            unkeyed.append(_BatchCandidate(idx=idx, event_id=uuid.uuid4(), item=item))
+        elif item.idempotency_key not in keyed_first:
+            keyed_first[item.idempotency_key] = _BatchCandidate(
+                idx=idx, event_id=uuid.uuid4(), item=item
+            )
+        else:
+            duplicates.append((idx, item, item.idempotency_key))
+
+    # Deterministic lock order on (org_id, idempotency_key) prevents multi-row deadlocks.
+    candidates = [
+        *[keyed_first[key] for key in sorted(keyed_first)],
+        *unkeyed,
+    ]
+    inserted_at: dict[uuid.UUID, datetime] = {}
+    for start in range(0, len(candidates), _EVENT_INSERT_CHUNK_SIZE):
+        chunk = candidates[start : start + _EVENT_INSERT_CHUNK_SIZE]
+        values = [
+            {
+                "id": cand.event_id,
+                "org_id": org_id,
+                "type": cand.item.event_type,
+                "payload": cand.item.payload,
+                "raw_payload": cand.item.raw_payload,
+                "deliver_at": cand.item.deliver_at,
+                "idempotency_key": cand.item.idempotency_key,
+                "traceparent": traceparent,
+            }
+            for cand in chunk
+        ]
+        inserted_rows = (
+            await session.execute(
+                pg_insert(Event)
+                .values(values)
+                .on_conflict_do_nothing(index_elements=[Event.org_id, Event.idempotency_key])
+                .returning(Event.id, Event.created_at)
+            )
+        ).all()
+        for row in inserted_rows:
+            inserted_at[row.id] = row.created_at
+
+    created_count = 0
+    canonical_by_key: dict[str, tuple[Event, int]] = {}
+    delivery_rows: list[tuple[uuid.UUID, uuid.UUID, datetime | None]] = []
+    conflicting_candidates: list[_BatchCandidate] = []
+
+    for cand in candidates:
+        created_ts = inserted_at.get(cand.event_id)
+        if created_ts is not None:
+            ep_ids = matched_endpoints[cand.idx]
+            ev = _event_from_inserted(
+                event_id=cand.event_id,
+                org_id=org_id,
+                item=cand.item,
+                traceparent=traceparent,
+                created_at=created_ts,
+            )
+            fanout = len(ep_ids)
+            outcomes[cand.idx] = BatchItemOutcome(
+                result=IngestResult(ev, deliveries_created=fanout, replayed=False)
+            )
+            created_count += 1
+            if cand.item.idempotency_key is not None:
+                canonical_by_key[cand.item.idempotency_key] = (ev, fanout)
+            for ep_id in ep_ids:
+                delivery_rows.append((ev.id, ep_id, cand.item.deliver_at))
+        else:
+            conflicting_candidates.append(cand)
+
+    if conflicting_candidates:
+        keys = [
+            cand.item.idempotency_key
+            for cand in conflicting_candidates
+            if cand.item.idempotency_key is not None
+        ]
+        existing_by_key, delivery_counts = await _resolve_conflicting_keys(
+            session, org_id=org_id, keys=keys
+        )
+        for cand in conflicting_candidates:
+            key = cand.item.idempotency_key
+            assert key is not None  # noqa: S101
+            existing = existing_by_key.get(key)
+            if existing is None:  # pragma: no cover - concurrent delete race
+                outcomes[cand.idx] = BatchItemOutcome(
+                    error=AppError(409, "idempotency_conflict", "Please retry the request.")
+                )
+                continue
+            deliv_count = delivery_counts.get(existing.id, 0)
+            canonical_by_key[key] = (existing, deliv_count)
+            outcomes[cand.idx] = _resolve_duplicate_against_event(cand.item, existing, deliv_count)
+
+    for dup_idx, dup_item, key in duplicates:
+        resolved = canonical_by_key.get(key)
+        if resolved is None:
+            outcomes[dup_idx] = BatchItemOutcome(
+                error=AppError(409, "idempotency_conflict", "Please retry the request.")
+            )
+            continue
+        outcomes[dup_idx] = _resolve_duplicate_against_event(dup_item, resolved[0], resolved[1])
+
+    if delivery_rows:
+        await _bulk_insert_deliveries(session, org_id=org_id, rows=delivery_rows)
+
+    return [out for out in outcomes if out is not None], created_count
+
+
+async def _create_events_batch_near_cap(
+    session: AsyncSession,
+    *,
+    org_id: uuid.UUID,
+    items: Sequence[BatchEventInput | AppError],
+    matched_endpoints: dict[int, list[uuid.UUID]],
+    max_queued_deliveries: int,
+    queued_so_far: int,
+) -> tuple[list[BatchItemOutcome], int]:
+    """Per-item savepoint fallback when the batch approaches or exceeds max_queued_deliveries."""
+    outcomes: list[BatchItemOutcome] = []
+    created_count = 0
+    for idx, item in enumerate(items):
         if isinstance(item, AppError):
             outcomes.append(BatchItemOutcome(error=item))
             continue
-
+        matched_count = len(matched_endpoints[idx])
+        if item.idempotency_key is None and (
+            queued_so_far >= max_queued_deliveries
+            or (matched_count > 0 and queued_so_far + matched_count > max_queued_deliveries)
+        ):
+            outcomes.append(
+                BatchItemOutcome(
+                    error=AppError(
+                        429,
+                        "queue_limit_exceeded",
+                        "Too many deliveries are currently queued for this organisation.",
+                        {"limit": max_queued_deliveries},
+                    )
+                )
+            )
+            continue
         try:
             async with session.begin_nested():
                 result = await _insert_event_in_tx(
@@ -364,9 +660,61 @@ async def create_events_batch(
 
         if not result.replayed:
             created_count += 1
-            if queued_so_far is not None:
-                queued_so_far += result.deliveries_created
+            queued_so_far += result.deliveries_created
         outcomes.append(BatchItemOutcome(result=result))
+    return outcomes, created_count
+
+
+async def create_events_batch(
+    session: AsyncSession,
+    *,
+    org_id: uuid.UUID,
+    items: Sequence[BatchEventInput | AppError],
+    max_queued_deliveries: int = 0,
+) -> list[BatchItemOutcome]:
+    """Ingest a batch of validated events or per-item errors using bulk SQL."""
+    endpoints = await _load_receiving_endpoints(session, org_id)
+    matched_endpoints: dict[int, list[uuid.UUID]] = {}
+    worst_case_deliveries = 0
+    has_valid_item = False
+    for idx, item in enumerate(items):
+        if isinstance(item, AppError):
+            continue
+        has_valid_item = True
+        matched = [
+            ep_id for ep_id, patterns in endpoints if event_subscribed(patterns, item.event_type)
+        ]
+        matched_endpoints[idx] = matched
+        worst_case_deliveries += len(matched)
+
+    if not has_valid_item:
+        return [BatchItemOutcome(error=item) for item in items if isinstance(item, AppError)]
+
+    queued_so_far = (
+        await count_queued_deliveries_capped(session, org_id, max_queued_deliveries)
+        if max_queued_deliveries > 0
+        else 0
+    )
+    under_cap = max_queued_deliveries <= 0 or (
+        queued_so_far < max_queued_deliveries
+        and queued_so_far + worst_case_deliveries <= max_queued_deliveries
+    )
+    if under_cap:
+        outcomes, created_count = await _create_events_batch_bulk(
+            session,
+            org_id=org_id,
+            items=items,
+            matched_endpoints=matched_endpoints,
+        )
+    else:
+        outcomes, created_count = await _create_events_batch_near_cap(
+            session,
+            org_id=org_id,
+            items=items,
+            matched_endpoints=matched_endpoints,
+            max_queued_deliveries=max_queued_deliveries,
+            queued_so_far=queued_so_far,
+        )
 
     await session.commit()
     if created_count:
@@ -391,11 +739,12 @@ async def _replay(
 
     # The same key must mean the same request. Reusing a key for different data
     # is a client bug; answering with the old event would hide it.
-    if (
-        existing.type != event_type
-        or existing.payload != payload
-        or existing.raw_payload != raw_payload
-        or existing.deliver_at != deliver_at
+    if not _same_event_inputs(
+        existing,
+        event_type=event_type,
+        payload=payload,
+        raw_payload=raw_payload,
+        deliver_at=deliver_at,
     ):
         raise AppError(
             409,
