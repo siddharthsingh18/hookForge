@@ -12,3 +12,5 @@ One file per significant decision, copied from [0000-template.md](0000-template.
 | 0006 | [One VM, no Kubernetes](0006-one-vm-no-kubernetes.md) | accepted (evolved in 0008) |
 | 0007 | [Time-based table partitioning for events, deliveries, and attempts](0007-time-partitioning-proposal.md) | proposed |
 | 0008 | [Production hardening architecture (queue fairness, auth, features & operations)](0008-production-hardening-architecture.md) | accepted |
+| 0009 | [Read replica routing and failover policy](0009-read-replica-routing-proposal.md) | proposed |
+| 0010 | [Billing integration architecture](0010-billing-integration-proposal.md) | proposed |
