@@ -189,6 +189,7 @@ class Endpoint(Base):
     breaker_state: Mapped[str] = mapped_column(String(20), server_default=BreakerState.CLOSED)
     consecutive_failures: Mapped[int] = mapped_column(server_default="0")
     breaker_opened_at: Mapped[datetime | None]
+    throttled_until: Mapped[datetime | None]
 
     created_at: Mapped[CreatedAt]
     updated_at: Mapped[datetime] = mapped_column(server_default=func.now(), onupdate=func.now())
@@ -258,6 +259,7 @@ class Delivery(Base):
     endpoint_id: Mapped[uuid.UUID] = mapped_column(_fk("endpoints.id"))
     status: Mapped[str] = mapped_column(String(20), server_default=DeliveryStatus.PENDING)
     attempts: Mapped[int] = mapped_column(server_default="0")
+    total_attempts: Mapped[int] = mapped_column(server_default="0")
     next_attempt_at: Mapped[datetime] = mapped_column(server_default=func.now())
     # The claim is a lease: if a worker dies, the lease expires and the delivery
     # becomes claimable again.
@@ -270,6 +272,7 @@ class Delivery(Base):
     __table_args__ = (
         CheckConstraint(_one_of("status", DeliveryStatus), name="status_valid"),
         CheckConstraint("attempts >= 0", name="attempts_non_negative"),
+        CheckConstraint("total_attempts >= 0", name="total_attempts_non_negative"),
         # An event is delivered to an endpoint once; replay re-queues the same row.
         UniqueConstraint("event_id", "endpoint_id", name="uq_deliveries_event_id_endpoint_id"),
         # The claim query's index. Partial, so it only contains deliveries that are
@@ -277,6 +280,13 @@ class Delivery(Base):
         Index(
             "deliveries_due",
             "next_attempt_at",
+            postgresql_where=text("status IN ('pending', 'retrying')"),
+        ),
+        Index(
+            "deliveries_due_by_endpoint",
+            "endpoint_id",
+            "next_attempt_at",
+            "id",
             postgresql_where=text("status IN ('pending', 'retrying')"),
         ),
         # For the sweeper that recovers deliveries whose worker died.
