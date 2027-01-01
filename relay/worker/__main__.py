@@ -87,6 +87,9 @@ async def _main(settings: Settings) -> None:
         concurrency=settings.worker_concurrency,
         lock_seconds=settings.worker_lock_seconds,
         worker_id=worker_id,
+        breaker_cooldown_seconds=settings.breaker_cooldown_seconds,
+        max_probes=settings.worker_max_probes_per_batch,
+        sweep_interval=settings.worker_sweep_interval_seconds,
     )
     # Retention and the demo reset, on a slow timer beside delivery.
     maintenance = MaintenanceWorker(

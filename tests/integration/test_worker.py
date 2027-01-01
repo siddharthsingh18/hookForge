@@ -606,9 +606,11 @@ async def test_one_crashing_delivery_does_not_stop_the_rest_of_the_batch(
         concurrency=1,
         lock_seconds=60,
         worker_id="worker-1",
+        sweep_interval=0,
     )
 
-    await worker.tick()
+    while await worker.tick():
+        pass
 
     statuses = sorted(d.status for d in await deliveries(session))
     assert statuses == ["in_flight", "succeeded", "succeeded", "succeeded", "succeeded"]
@@ -616,7 +618,8 @@ async def test_one_crashing_delivery_does_not_stop_the_rest_of_the_batch(
     # The stuck one is not lost: once its lease expires, the sweeper re-queues it.
     await session.execute(text("UPDATE deliveries SET locked_until = now() - interval '1 second'"))
     await session.commit()
-    await worker.tick()
+    while await worker.tick():
+        pass
     assert {d.status for d in await deliveries(session)} == {"succeeded"}
 
 

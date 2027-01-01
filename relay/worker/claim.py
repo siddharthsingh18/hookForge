@@ -198,9 +198,9 @@ async def claim_due(
     *,
     worker_id: str,
     limit: int,
-    lock_seconds: int,
+    lock_seconds: float,
     breaker_cooldown_seconds: int = 60,
-    probe_timeout_seconds: int | None = None,
+    probe_timeout_seconds: float | None = None,
     max_probes: int = 5,
 ) -> list[uuid.UUID]:
     """Lease up to ``limit`` due deliveries to this worker in fair org/endpoint order."""
@@ -267,7 +267,7 @@ async def renew_leases(
     *,
     delivery_ids: Sequence[uuid.UUID],
     worker_id: str,
-    lock_seconds: int,
+    lock_seconds: float,
 ) -> list[uuid.UUID]:
     """Extend ``locked_until`` for active in-flight deliveries still held by ``worker_id``."""
     ids = list(delivery_ids)
