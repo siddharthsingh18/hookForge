@@ -71,3 +71,23 @@ print(generate_latest(build_scrape_registry()).decode())
             os.environ.pop("PROMETHEUS_MULTIPROC_DIR", None)
         else:
             os.environ["PROMETHEUS_MULTIPROC_DIR"] = monkey_env_prev
+
+
+def test_ensure_api_multiproc_dir_prepares_and_cleans_shards(tmp_path: Path) -> None:
+    from relay.api.__main__ import ensure_api_multiproc_dir
+
+    mp_dir = tmp_path / "api-prom"
+    mp_dir.mkdir()
+    stale = mp_dir / "counter_12345.db"
+    stale.write_bytes(b"stale")
+    prev = os.environ.get("PROMETHEUS_MULTIPROC_DIR")
+    try:
+        resolved = ensure_api_multiproc_dir(str(mp_dir), workers=2)
+        assert resolved == str(mp_dir)
+        assert not stale.exists()
+        assert os.environ.get("PROMETHEUS_MULTIPROC_DIR") == str(mp_dir)
+    finally:
+        if prev is None:
+            os.environ.pop("PROMETHEUS_MULTIPROC_DIR", None)
+        else:
+            os.environ["PROMETHEUS_MULTIPROC_DIR"] = prev

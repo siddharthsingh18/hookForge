@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1
-# Render free tier: a free Render service is ONE web container, so this image
-# runs the dashboard (Caddy), the API and the worker together (see start.sh).
+# Render web container: serves the dashboard (Caddy) and multi-worker API.
+# Background workers and pre-deploy migrations run separately (see render.yaml).
 # Build from the repository root:  docker build -f deploy/render/Dockerfile .
 
 # ---- dashboard ----------------------------------------------------------------
