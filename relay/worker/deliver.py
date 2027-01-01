@@ -281,7 +281,11 @@ class DeliveryProcessor:
                 endpoint_id=endpoint.id,
                 attempt_number=delivery.total_attempts + 1,
                 url=endpoint.url,
-                body=build_body(event.id, event.type, event.created_at, event.payload),
+                body=(
+                    event.raw_payload.encode("utf-8")
+                    if event.raw_payload is not None
+                    else build_body(event.id, event.type, event.created_at, event.payload)
+                ),
                 message_id=str(event.id),
                 secrets=secrets,
                 custom_headers={str(k): str(v) for k, v in (endpoint.custom_headers or {}).items()},

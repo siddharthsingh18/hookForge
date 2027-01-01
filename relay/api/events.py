@@ -2,11 +2,18 @@
 
 import json
 import uuid
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Header, Query, Request, Response
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    StringConstraints,
+    ValidationError,
+    model_validator,
+)
 
 from relay.api.deps import (
     EventsReadActorDep,
@@ -17,6 +24,7 @@ from relay.api.deps import (
 )
 from relay.api.endpoints import EventType
 from relay.api.pagination import DEFAULT_PAGE_SIZE, MAX_PAGE_SIZE, Page, encode_cursor, newest_first
+from relay.core.config import Settings
 from relay.core.errors import AppError
 from relay.db.models import Event
 from relay.services import events as event_service
@@ -34,7 +42,23 @@ class EventIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     type: EventType = Field(examples=["order.paid"])
-    payload: dict[str, Any] = Field(examples=[{"order_id": 42, "amount": 1999}])
+    payload: dict[str, Any] | None = Field(
+        default=None, examples=[{"order_id": 42, "amount": 1999}]
+    )
+    raw_payload: str | None = Field(
+        default=None, min_length=1, description="Optional raw UTF-8 body delivered verbatim."
+    )
+    deliver_at: datetime | None = Field(
+        default=None, description="Optional scheduled delivery timestamp (UTC)."
+    )
+
+    @model_validator(mode="after")
+    def _has_body(self) -> "EventIn":
+        if self.payload is None and self.raw_payload is None:
+            raise ValueError("Either 'payload' or 'raw_payload' must be provided.")
+        if self.deliver_at is not None and self.deliver_at.tzinfo is None:
+            raise ValueError("'deliver_at' must include a timezone offset.")
+        return self
 
 
 class EventAccepted(BaseModel):
@@ -50,6 +74,8 @@ class EventOut(BaseModel):
     id: uuid.UUID
     type: str
     payload: dict[str, Any]
+    raw_payload: str | None = None
+    deliver_at: datetime | None = None
     idempotency_key: str | None
     created_at: datetime
 
@@ -58,8 +84,18 @@ class BatchEventItem(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     type: EventType
-    payload: dict[str, Any]
+    payload: dict[str, Any] | None = None
+    raw_payload: str | None = Field(default=None, min_length=1)
+    deliver_at: datetime | None = None
     idempotency_key: IdempotencyKey | None = None
+
+    @model_validator(mode="after")
+    def _has_body(self) -> "BatchEventItem":
+        if self.payload is None and self.raw_payload is None:
+            raise ValueError("Either 'payload' or 'raw_payload' must be provided.")
+        if self.deliver_at is not None and self.deliver_at.tzinfo is None:
+            raise ValueError("'deliver_at' must include a timezone offset.")
+        return self
 
 
 class BatchEventEnvelope(BaseModel):
@@ -108,27 +144,64 @@ async def _read_body(request: Request, limit: int) -> bytes:
     return bytes(body)
 
 
-def _reject(message: str, error_type: str) -> AppError:
-    details = [{"loc": ["body", "payload"], "msg": message, "type": error_type}]
+def _reject(
+    message: str, error_type: str, *, loc: tuple[str | int, ...] = ("body", "payload")
+) -> AppError:
+    details = [{"loc": list(loc), "msg": message, "type": error_type}]
     return AppError(422, "validation_error", "The request is not valid.", details)
 
 
-def _check_storable(payload: dict[str, Any]) -> None:
-    """Refuse payloads that are valid for Python but not for JSON or PostgreSQL.
+def _check_storable(
+    payload: dict[str, Any] | None,
+    raw_payload: str | None,
+    deliver_at: datetime | None,
+    settings: Settings,
+    *,
+    prefix: tuple[str | int, ...] = ("body",),
+) -> None:
+    """Refuse payloads that are valid for Python but not for JSON or PostgreSQL,
+    oversized raw payloads, or deliver_at schedules beyond configured bounds."""
+    if payload is not None:
+        try:
+            # allow_nan=False: Infinity and NaN (e.g. from 1e999) are not JSON.
+            encoded = json.dumps(payload, allow_nan=False)
+        except ValueError as exc:
+            raise _reject(
+                "The payload contains a number that is not valid JSON (Infinity or NaN).",
+                "payload_not_finite",
+                loc=(*prefix, "payload"),
+            ) from exc
+        if "\\u0000" in encoded:
+            # PostgreSQL's jsonb cannot store the NUL character.
+            raise _reject(
+                "The payload must not contain NUL characters.",
+                "payload_nul_character",
+                loc=(*prefix, "payload"),
+            )
 
-    Without this they fail deep inside the database driver and surface as a 500.
-    """
-    try:
-        # allow_nan=False: Infinity and NaN (e.g. from 1e999) are not JSON.
-        encoded = json.dumps(payload, allow_nan=False)
-    except ValueError as exc:
-        raise _reject(
-            "The payload contains a number that is not valid JSON (Infinity or NaN).",
-            "payload_not_finite",
-        ) from exc
-    if "\\u0000" in encoded:
-        # PostgreSQL's jsonb cannot store the NUL character.
-        raise _reject("The payload must not contain NUL characters.", "payload_nul_character")
+    if raw_payload is not None:
+        if "\x00" in raw_payload:
+            raise _reject(
+                "raw_payload must not contain NUL characters.",
+                "payload_nul_character",
+                loc=(*prefix, "raw_payload"),
+            )
+        if len(raw_payload.encode("utf-8")) > settings.max_event_bytes:
+            raise _reject(
+                f"raw_payload may be at most {settings.max_event_bytes} UTF-8 bytes.",
+                "payload_too_large",
+                loc=(*prefix, "raw_payload"),
+            )
+
+    if deliver_at is not None:
+        max_future = datetime.now(UTC) + timedelta(days=settings.event_max_deliver_at_days)
+        if deliver_at > max_future:
+            raise _reject(
+                f"deliver_at may be at most {settings.event_max_deliver_at_days} "
+                "days in the future.",
+                "deliver_at_too_far",
+                loc=(*prefix, "deliver_at"),
+            )
 
 
 def _validation_error(
@@ -141,26 +214,37 @@ def _validation_error(
     return AppError(422, "validation_error", "The request is not valid.", details)
 
 
-def _parse_event(body: bytes) -> EventIn:
+def _parse_event(body: bytes, settings: Settings) -> EventIn:
     try:
         event = EventIn.model_validate_json(body)
-        _check_storable(event.payload)
+        _check_storable(event.payload, event.raw_payload, event.deliver_at, settings)
         return event
     except ValidationError as exc:
         raise _validation_error(exc) from exc
 
 
-def _parse_batch_item(raw: Any, index: int) -> BatchEventInput | AppError:
+def _parse_batch_item(raw: Any, index: int, settings: Settings) -> BatchEventInput | AppError:
+    prefix: tuple[str | int, ...] = ("body", "items", index)
     try:
         item = BatchEventItem.model_validate(raw)
-        _check_storable(item.payload)
+        _check_storable(
+            item.payload,
+            item.raw_payload,
+            item.deliver_at,
+            settings,
+            prefix=prefix,
+        )
         return BatchEventInput(
-            event_type=item.type, payload=item.payload, idempotency_key=item.idempotency_key
+            event_type=item.type,
+            payload=item.payload if item.payload is not None else {},
+            idempotency_key=item.idempotency_key,
+            raw_payload=item.raw_payload,
+            deliver_at=item.deliver_at,
         )
     except AppError as exc:
         return exc
     except ValidationError as exc:
-        return _validation_error(exc, prefix=("body", "items", index))
+        return _validation_error(exc, prefix=prefix)
 
 
 @router.post(
@@ -199,7 +283,7 @@ async def ingest_event(
 
     Returns as soon as the event is stored. Delivery happens in the background.
     """
-    event_in = _parse_event(await _read_body(request, settings.max_event_bytes))
+    event_in = _parse_event(await _read_body(request, settings.max_event_bytes), settings)
     await event_service.enforce_ingest_rate_limits(
         redis,
         org_id=context.org_id,
@@ -211,7 +295,9 @@ async def ingest_event(
         session,
         org_id=context.org_id,
         event_type=event_in.type,
-        payload=event_in.payload,
+        payload=event_in.payload if event_in.payload is not None else {},
+        raw_payload=event_in.raw_payload,
+        deliver_at=event_in.deliver_at,
         idempotency_key=idempotency_key,
         max_queued_deliveries=settings.max_queued_deliveries_per_org,
     )
@@ -266,7 +352,7 @@ async def ingest_events_batch(
         cost=float(len(envelope.items)),
     )
 
-    parsed_items = [_parse_batch_item(raw, idx) for idx, raw in enumerate(envelope.items)]
+    parsed_items = [_parse_batch_item(raw, idx, settings) for idx, raw in enumerate(envelope.items)]
     outcomes = await event_service.create_events_batch(
         session,
         org_id=context.org_id,

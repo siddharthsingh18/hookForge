@@ -23,7 +23,17 @@ from typing import Any, cast
 
 from redis.asyncio import Redis
 from redis.exceptions import RedisError
-from sqlalchemy import CursorResult, func, insert, literal, or_, select, text
+from sqlalchemy import (
+    CursorResult,
+    String,
+    bindparam,
+    func,
+    insert,
+    literal,
+    or_,
+    select,
+    text,
+)
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -70,6 +80,8 @@ class BatchEventInput:
     event_type: str
     payload: dict[str, Any]
     idempotency_key: str | None
+    raw_payload: str | None = None
+    deliver_at: datetime | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -144,6 +156,8 @@ async def _insert_event_in_tx(
     event_type: str,
     payload: dict[str, Any],
     idempotency_key: str | None,
+    raw_payload: str | None = None,
+    deliver_at: datetime | None = None,
     only_endpoint_id: uuid.UUID | None = None,
     max_queued_deliveries: int = 0,
     queued_so_far: int | None = None,
@@ -164,6 +178,8 @@ async def _insert_event_in_tx(
                 org_id=org_id,
                 type=event_type,
                 payload=payload,
+                raw_payload=raw_payload,
+                deliver_at=deliver_at,
                 idempotency_key=idempotency_key,
                 traceparent=traceparent,
             )
@@ -175,7 +191,9 @@ async def _insert_event_in_tx(
     if inserted is None:
         if not in_savepoint:
             await session.rollback()
-        return await _replay(session, org_id, event_type, payload, idempotency_key)
+        return await _replay(
+            session, org_id, event_type, payload, raw_payload, deliver_at, idempotency_key
+        )
 
     if max_queued_deliveries > 0:
         queued_now = (
@@ -193,17 +211,37 @@ async def _insert_event_in_tx(
     else:
         queued_now = 0
 
-    subscribed = select(literal(org_id), literal(event_id), Endpoint.id).where(
-        Endpoint.org_id == org_id
+    select_columns: list[Any] = [literal(org_id), literal(event_id), Endpoint.id]
+    target_columns: list[Any] = [Delivery.org_id, Delivery.event_id, Delivery.endpoint_id]
+    if deliver_at is not None:
+        select_columns.append(func.greatest(literal(deliver_at), func.now()))
+        target_columns.append(Delivery.next_attempt_at)
+
+    subscribed = select(*select_columns).where(
+        Endpoint.org_id == org_id,
+        Endpoint.deleted_at.is_(None),
     )
     if only_endpoint_id is not None:
         subscribed = subscribed.where(Endpoint.id == only_endpoint_id)
     else:
+        wildcard_match = text(
+            """
+            EXISTS (
+                SELECT 1
+                FROM unnest(endpoints.event_types) AS pat
+                WHERE :et LIKE replace(
+                    replace(replace(replace(pat, '!', '!!'), '%', '!%'), '_', '!_'),
+                    '*',
+                    '%'
+                ) ESCAPE '!'
+            )
+            """
+        ).bindparams(bindparam("et", value=event_type, type_=String()))
         subscribed = subscribed.where(
             Endpoint.status.in_(_RECEIVING_STATUSES),
             or_(
                 func.cardinality(Endpoint.event_types) == 0,  # subscribed to everything
-                Endpoint.event_types.contains([event_type]),
+                wildcard_match,
             ),
         )
     # One INSERT ... SELECT: however many endpoints match, it is a single statement.
@@ -211,7 +249,7 @@ async def _insert_event_in_tx(
         CursorResult[Any],
         await session.execute(
             insert(Delivery).from_select(
-                [Delivery.org_id, Delivery.event_id, Delivery.endpoint_id],
+                target_columns,
                 subscribed,
                 # Let Postgres generate each row's id. With Python-side defaults
                 # SQLAlchemy would compute ONE uuid and reuse it for every row.
@@ -237,6 +275,8 @@ async def _insert_event_in_tx(
         org_id=org_id,
         type=event_type,
         payload=payload,
+        raw_payload=raw_payload,
+        deliver_at=deliver_at,
         idempotency_key=idempotency_key,
         traceparent=traceparent,
         created_at=inserted.created_at,
@@ -251,6 +291,8 @@ async def create_event(
     event_type: str,
     payload: dict[str, Any],
     idempotency_key: str | None,
+    raw_payload: str | None = None,
+    deliver_at: datetime | None = None,
     only_endpoint_id: uuid.UUID | None = None,
     max_queued_deliveries: int = 0,
 ) -> IngestResult:
@@ -266,6 +308,8 @@ async def create_event(
             event_type=event_type,
             payload=payload,
             idempotency_key=idempotency_key,
+            raw_payload=raw_payload,
+            deliver_at=deliver_at,
             only_endpoint_id=only_endpoint_id,
             max_queued_deliveries=max_queued_deliveries,
         )
@@ -308,6 +352,8 @@ async def create_events_batch(
                     event_type=item.event_type,
                     payload=item.payload,
                     idempotency_key=item.idempotency_key,
+                    raw_payload=item.raw_payload,
+                    deliver_at=item.deliver_at,
                     max_queued_deliveries=max_queued_deliveries,
                     queued_so_far=queued_so_far,
                     in_savepoint=True,
@@ -333,6 +379,8 @@ async def _replay(
     org_id: uuid.UUID,
     event_type: str,
     payload: dict[str, Any],
+    raw_payload: str | None,
+    deliver_at: datetime | None,
     idempotency_key: str | None,
 ) -> IngestResult:
     existing = await session.scalar(
@@ -343,7 +391,12 @@ async def _replay(
 
     # The same key must mean the same request. Reusing a key for different data
     # is a client bug; answering with the old event would hide it.
-    if existing.type != event_type or existing.payload != payload:
+    if (
+        existing.type != event_type
+        or existing.payload != payload
+        or existing.raw_payload != raw_payload
+        or existing.deliver_at != deliver_at
+    ):
         raise AppError(
             409,
             "idempotency_key_reused",
