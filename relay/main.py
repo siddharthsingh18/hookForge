@@ -29,6 +29,7 @@ from relay.core.config import Settings, get_settings
 from relay.core.email import EmailSender, build_email_sender
 from relay.core.errors import register_exception_handlers
 from relay.core.logging import configure_logging, get_logger
+from relay.core.metrics import mark_process_dead, prepare_multiproc_dir
 from relay.core.middleware import RequestContextMiddleware, TrustedProxyMiddleware
 from relay.core.redis import create_redis
 from relay.core.telemetry import configure_tracing, instrument_app, instrument_engine
@@ -51,6 +52,7 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        prepare_multiproc_dir(settings.prometheus_multiproc_dir)
         engine = create_engine(settings, application_name="relay-api")
         instrument_engine(engine)
         redis = create_redis(settings)
@@ -74,6 +76,7 @@ def create_app(
                 log.warning("api.usage_flush_failed", error=type(exc).__name__)
             await redis.aclose()
             await engine.dispose()
+            mark_process_dead()
             if tracer_provider is not None:
                 tracer_provider.shutdown()  # flush spans still in the buffer
             log.info("api.stopped")

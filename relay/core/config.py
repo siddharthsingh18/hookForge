@@ -72,6 +72,19 @@ class Settings(BaseSettings):
     metrics_public: bool | None = None
     metrics_auth_token: SecretStr | None = None
     metrics_allow_cidrs: list[str] = []
+    # When None: inline queue gauges on API /metrics only in environment="test".
+    metrics_include_queue_gauges: bool | None = None
+    prometheus_multiproc_dir: str | None = None
+
+    # API server process configuration (used by `python -m relay.api`)
+    api_host: str = "0.0.0.0"  # noqa: S104
+    api_port: int = Field(default=8000, ge=1, le=65535)
+    api_workers: int = Field(default=1, ge=1, le=32)
+
+    # Standalone queue metrics collector (`python -m relay.collector`)
+    collector_host: str = "0.0.0.0"  # noqa: S104
+    collector_port: int = Field(default=9101, ge=1, le=65535)
+    collector_cache_seconds: float = Field(default=2.0, ge=0, le=60)
 
     # Endpoints and events
     # Encrypts endpoint signing secrets (and MFA seeds) at rest: base64 of 32 random bytes.
@@ -245,6 +258,12 @@ class Settings(BaseSettings):
         if self.metrics_public is not None:
             return self.metrics_public
         return self.environment != "production"
+
+    @property
+    def metrics_should_include_queue_gauges(self) -> bool:
+        if self.metrics_include_queue_gauges is not None:
+            return self.metrics_include_queue_gauges
+        return self.environment == "test"
 
     @property
     def trusted_proxy_networks(self) -> tuple[IPNetwork, ...]:

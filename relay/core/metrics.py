@@ -1,24 +1,23 @@
-"""Prometheus metrics.
+"""Prometheus metrics and multiprocess registry helpers.
 
-Prometheus *pulls*: every few seconds it requests ``/metrics`` from each process
-and stores the numbers it finds. So each process only has to keep counters in
-memory and print them on request; it never pushes anything anywhere.
-
-Three kinds are used here:
-
-* **Counter**: only ever goes up (events ingested). You graph its *rate*.
-* **Histogram**: counts observations in buckets (delivery duration), from which
-  Prometheus estimates percentiles such as p95.
-* **Gauge**: a value that goes up and down (queue depth). These are read from the
-  database at scrape time, because the queue's state lives there, not in any one
-  process.
+Counters and histograms live in the default process registry (backed by
+``PROMETHEUS_MULTIPROC_DIR`` mmap shards when enabled across multiple workers).
+Database-derived queue gauges live in a dedicated collector
+(``relay.core.queue_collector``) rather than module-level globals so they are
+reported cleanly by one collector instead of duplicated per process.
 
 Labels are kept to small, fixed sets (result, route, status). Putting an endpoint
 id or an organisation id in a label would create one time series per customer and
 overwhelm Prometheus; per-customer detail belongs in the database and the logs.
 """
 
-from prometheus_client import Counter, Gauge, Histogram
+import os
+from collections.abc import Iterable
+from pathlib import Path
+
+from prometheus_client import REGISTRY, CollectorRegistry, Counter, Histogram, multiprocess
+from prometheus_client.metrics_core import Metric
+from prometheus_client.registry import Collector
 
 # ---------------------------------------------------------------------- ingest
 EVENTS_INGESTED = Counter(
@@ -52,7 +51,6 @@ LEASES_RECOVERED = Counter(
     "Deliveries re-queued because the worker holding them stopped responding.",
 )
 
-# ----------------------------------------------------------------------- queue
 # ---------------------------------------------------------------- housekeeping
 EVENTS_PURGED = Counter(
     "relay_retention_events_deleted",
@@ -84,20 +82,6 @@ DEMO_RESETS = Counter(
     "Times the public demo's data was wiped and seeded again.",
 )
 
-QUEUE_DEPTH = Gauge(
-    "relay_queue_depth",
-    "Deliveries that are not finished yet, by status.",
-    ["status"],
-)
-OLDEST_PENDING_AGE = Gauge(
-    "relay_oldest_pending_age_seconds",
-    "How overdue the most overdue deliverable delivery is. Near zero when workers keep up.",
-)
-BREAKER_OPEN_ENDPOINTS = Gauge(
-    "relay_breaker_open_endpoints",
-    "Endpoints whose circuit breaker is open or half-open (deliveries on hold).",
-)
-
 # ------------------------------------------------------------------------ HTTP
 HTTP_REQUESTS = Counter(
     "relay_http_requests",
@@ -112,3 +96,64 @@ HTTP_REQUEST_DURATION = Histogram(
 )
 
 QUEUE_STATUSES = ("pending", "retrying", "in_flight")
+
+
+def multiproc_dir() -> str | None:
+    """Return the configured Prometheus multiprocess directory path, if set."""
+    raw = os.environ.get("PROMETHEUS_MULTIPROC_DIR")
+    if not raw:
+        return None
+    stripped = raw.strip()
+    return stripped or None
+
+
+def prepare_multiproc_dir(path: str | None = None, *, clean: bool = False) -> Path | None:
+    """Ensure the Prometheus multiprocess shard directory exists (optionally cleaning .db files)."""
+    target = path or multiproc_dir()
+    if not target:
+        return None
+    os.environ["PROMETHEUS_MULTIPROC_DIR"] = target
+    directory = Path(target)
+    directory.mkdir(parents=True, exist_ok=True)
+    if clean:
+        for shard in directory.glob("*.db"):
+            shard.unlink(missing_ok=True)
+    return directory
+
+
+def mark_process_dead(pid: int | None = None) -> None:
+    """Remove per-PID live gauge shards when a worker process shuts down."""
+    path = multiproc_dir()
+    if not path or not os.path.isdir(path):
+        return
+    multiprocess.mark_process_dead(pid or os.getpid(), path=path)  # type: ignore[no-untyped-call]
+
+
+class _DelegatingCollector:
+    """Expose samples from an existing registry inside a temporary scrape registry."""
+
+    def __init__(self, source: CollectorRegistry) -> None:
+        self._source = source
+
+    def collect(self) -> Iterable[Metric]:
+        return self._source.collect()
+
+
+def build_scrape_registry(*extra_collectors: Collector) -> CollectorRegistry:
+    """Build a registry for HTTP ``/metrics`` scrapes (multiprocess-aware)."""
+    path = multiproc_dir()
+    if path and os.path.isdir(path):
+        registry = CollectorRegistry(auto_describe=False)
+        multiprocess.MultiProcessCollector(registry, path=path)  # type: ignore[no-untyped-call]
+        for collector in extra_collectors:
+            registry.register(collector)
+        return registry
+
+    if not extra_collectors:
+        return REGISTRY
+
+    registry = CollectorRegistry(auto_describe=False)
+    registry.register(_DelegatingCollector(REGISTRY))
+    for collector in extra_collectors:
+        registry.register(collector)
+    return registry
