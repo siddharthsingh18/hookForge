@@ -41,7 +41,7 @@ from relay.domain.ssrf import (
     Resolver,
     SsrfError,
     UnresolvableHostError,
-    resolve_and_check,
+    resolve_and_check_all,
 )
 from relay.services.endpoints import active_secrets
 from relay.worker.sender import Sender, SendResult, clean_text, mask_headers
@@ -314,7 +314,7 @@ class DeliveryProcessor:
             )
         policy = _TRUST_ALL if trusted else self._address_policy
         try:
-            target = await resolve_and_check(
+            targets = await resolve_and_check_all(
                 job.url, policy, self._resolver, require_https=self._require_https and not trusted
             )
         except UnresolvableHostError as exc:
@@ -323,7 +323,7 @@ class DeliveryProcessor:
             # Refused before any connection was made.
             return headers, SendResult(0, error_kind=ErrorKind.SSRF_BLOCKED, error_message=str(exc))
 
-        return headers, await self._sender.send(job.url, target, headers, job.body)
+        return headers, await self._sender.send_many(job.url, targets, headers, job.body)
 
     # ------------------------------------------------------------------- record
     async def _record(

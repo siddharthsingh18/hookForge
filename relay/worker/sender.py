@@ -18,8 +18,10 @@ import ipaddress
 import socket
 import ssl
 import time
+from collections import OrderedDict
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from typing import cast
 
 import httpx
 
@@ -29,6 +31,7 @@ from relay.domain.ssrf import ResolvedTarget, UnresolvableHostError
 _MAX_STORED_HEADERS = 40
 _MAX_HEADER_VALUE = 300
 _SENSITIVE_HEADERS = frozenset({"set-cookie", "authorization", "proxy-authorization", "cookie"})
+_PoolKey = tuple[str, str, int, str]
 
 
 @dataclass(frozen=True, slots=True)
@@ -95,15 +98,104 @@ def _caused_by_tls(exc: BaseException) -> bool:
     return False
 
 
+class _PinnedPoolingTransport(httpx.AsyncBaseTransport):
+    """Per-(scheme, hostname, port, vetted_ip) HTTP connection pools.
+
+    Keying pools by both the original hostname and the vetted IP ensures two
+    hostnames sharing an IP (such as CDN virtual hosts) never share a TLS
+    session or skip SNI/certificate validation for each other.
+    """
+
+    def __init__(
+        self,
+        *,
+        max_keepalive_connections: int,
+        keepalive_expiry: float,
+        max_hosts: int = 128,
+    ) -> None:
+        self._limits = httpx.Limits(
+            max_connections=200,
+            max_keepalive_connections=max_keepalive_connections,
+            keepalive_expiry=keepalive_expiry,
+        )
+        self._max_hosts = max(max_hosts, 1)
+        self._pools: OrderedDict[_PoolKey, httpx.AsyncHTTPTransport] = OrderedDict()
+        self._active: dict[_PoolKey, int] = {}
+
+    def _acquire(
+        self, key: _PoolKey
+    ) -> tuple[httpx.AsyncHTTPTransport, list[httpx.AsyncHTTPTransport]]:
+        evicted: list[httpx.AsyncHTTPTransport] = []
+        transport = self._pools.get(key)
+        if transport is not None:
+            self._pools.move_to_end(key)
+        else:
+            transport = httpx.AsyncHTTPTransport(limits=self._limits, trust_env=False)
+            self._pools[key] = transport
+            for old_key in list(self._pools):
+                if len(self._pools) <= self._max_hosts:
+                    break
+                if old_key != key and self._active.get(old_key, 0) == 0:
+                    evicted.append(self._pools.pop(old_key))
+                    self._active.pop(old_key, None)
+        self._active[key] = self._active.get(key, 0) + 1
+        return transport, evicted
+
+    def _release(self, key: _PoolKey) -> None:
+        remaining = self._active.get(key, 0) - 1
+        if remaining > 0:
+            self._active[key] = remaining
+        else:
+            self._active.pop(key, None)
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        raw_key = request.extensions.get("relay_pool_key")
+        if isinstance(raw_key, tuple) and len(raw_key) == 4:
+            key = cast(_PoolKey, raw_key)
+        else:
+            port = request.url.port or (443 if request.url.scheme == "https" else 80)
+            key = (request.url.scheme, request.url.host, port, request.url.host)
+
+        transport, evicted = self._acquire(key)
+        for old in evicted:
+            await old.aclose()
+        try:
+            return await transport.handle_async_request(request)
+        finally:
+            self._release(key)
+
+    async def aclose(self) -> None:
+        pools = list(self._pools.values())
+        self._pools.clear()
+        self._active.clear()
+        for transport in pools:
+            await transport.aclose()
+
+
 class Sender:
-    def __init__(self, *, connect_timeout: float, total_timeout: float, snippet_bytes: int) -> None:
+    def __init__(
+        self,
+        *,
+        connect_timeout: float,
+        total_timeout: float,
+        snippet_bytes: int,
+        max_keepalive_connections: int = 20,
+        keepalive_expiry: float = 30.0,
+        max_pool_hosts: int = 128,
+    ) -> None:
+        self._connect_timeout = connect_timeout
         self._total_timeout = total_timeout
         self._snippet_bytes = snippet_bytes
+        self._transport = _PinnedPoolingTransport(
+            max_keepalive_connections=max_keepalive_connections,
+            keepalive_expiry=keepalive_expiry,
+            max_hosts=max_pool_hosts,
+        )
         self._client = httpx.AsyncClient(
+            transport=self._transport,
             follow_redirects=False,
             trust_env=False,  # ignore HTTP(S)_PROXY: a proxy would bypass IP pinning
             timeout=httpx.Timeout(total_timeout, connect=connect_timeout),
-            limits=httpx.Limits(max_connections=200, max_keepalive_connections=0),
         )
 
     @property
@@ -117,16 +209,18 @@ class Sender:
     async def send(
         self, url: str, target: ResolvedTarget, headers: Mapping[str, str], body: bytes
     ) -> SendResult:
-        original = httpx.URL(url)
-        pinned = original.copy_with(host=target.ip)
-        request_headers = {**headers, "host": original.netloc.decode("ascii")}
-        extensions: dict[str, str] = {}
-        if target.scheme == "https" and not _is_ip_literal(target.host):
-            # Present and verify the certificate for the real hostname, even
-            # though the TCP connection goes to the pinned IP.
-            extensions["sni_hostname"] = target.host
+        return await self.send_many(url, (target,), headers, body)
 
+    async def send_many(
+        self, url: str, targets: Sequence[ResolvedTarget], headers: Mapping[str, str], body: bytes
+    ) -> SendResult:
+        if not targets:
+            return SendResult(0, error_kind=ErrorKind.DNS, error_message="no vetted addresses")
+
+        original = httpx.URL(url)
+        request_headers = {**headers, "host": original.netloc.decode("ascii")}
         started = time.perf_counter()
+        deadline = started + self._total_timeout
 
         def elapsed_ms() -> int:
             return int((time.perf_counter() - started) * 1000)
@@ -134,40 +228,64 @@ class Sender:
         def failed(kind: ErrorKind, message: str) -> SendResult:
             return SendResult(elapsed_ms(), error_kind=kind, error_message=clean_text(message, 500))
 
-        try:
-            # httpx's own timeouts are per phase (connect, each read). This outer
-            # one caps the whole exchange, so a receiver that drips one byte at a
-            # time cannot hold a worker slot forever.
-            async with (
-                asyncio.timeout(self._total_timeout),
-                self._client.stream(
-                    "POST", pinned, headers=request_headers, content=body, extensions=extensions
-                ) as response,
-            ):
-                snippet = await self._read_snippet(response)
-                response_headers = mask_headers(response.headers)
-                status = response.status_code
-        except (TimeoutError, httpx.TimeoutException):
-            return failed(ErrorKind.TIMEOUT, "the receiver did not respond in time")
-        except httpx.ConnectError as exc:
-            if _caused_by_tls(exc):
-                return failed(ErrorKind.TLS, f"TLS handshake failed: {exc}")
-            return failed(ErrorKind.CONNECT, f"could not connect: {exc}")
-        except httpx.HTTPError as exc:
-            if _caused_by_tls(exc):
-                return failed(ErrorKind.TLS, f"TLS error: {exc}")
-            return failed(ErrorKind.OTHER, f"{type(exc).__name__}: {exc}")
+        for index, target in enumerate(targets):
+            remaining = deadline - time.perf_counter()
+            if remaining <= 0:
+                return failed(ErrorKind.TIMEOUT, "the receiver did not respond in time")
 
-        ok = 200 <= status < 300
-        return SendResult(
-            elapsed_ms(),
-            status_code=status,
-            error_kind=None if ok else ErrorKind.HTTP_STATUS,
-            error_message=None if ok else f"the receiver answered HTTP {status}",
-            response_snippet=snippet,
-            response_headers=response_headers,
-            retry_after=response.headers.get("retry-after"),
-        )
+            pinned = original.copy_with(host=target.ip)
+            extensions: dict[str, object] = {
+                "relay_pool_key": (target.scheme, target.host, target.port, target.ip)
+            }
+            if target.scheme == "https" and not _is_ip_literal(target.host):
+                # Present and verify the certificate for the real hostname, even
+                # though the TCP connection goes to the pinned IP.
+                extensions["sni_hostname"] = target.host
+
+            has_more = index + 1 < len(targets)
+            try:
+                async with (
+                    asyncio.timeout(remaining),
+                    self._client.stream(
+                        "POST",
+                        pinned,
+                        headers=request_headers,
+                        content=body,
+                        extensions=extensions,
+                    ) as response,
+                ):
+                    snippet = await self._read_snippet(response)
+                    response_headers = mask_headers(response.headers)
+                    status = response.status_code
+            except httpx.ConnectTimeout:
+                if has_more and deadline - time.perf_counter() > 0:
+                    continue
+                return failed(ErrorKind.TIMEOUT, "the receiver did not respond in time")
+            except (TimeoutError, httpx.TimeoutException):
+                return failed(ErrorKind.TIMEOUT, "the receiver did not respond in time")
+            except httpx.ConnectError as exc:
+                if _caused_by_tls(exc):
+                    return failed(ErrorKind.TLS, f"TLS handshake failed: {exc}")
+                if has_more and deadline - time.perf_counter() > 0:
+                    continue
+                return failed(ErrorKind.CONNECT, f"could not connect: {exc}")
+            except httpx.HTTPError as exc:
+                if _caused_by_tls(exc):
+                    return failed(ErrorKind.TLS, f"TLS error: {exc}")
+                return failed(ErrorKind.OTHER, f"{type(exc).__name__}: {exc}")
+
+            ok = 200 <= status < 300
+            return SendResult(
+                elapsed_ms(),
+                status_code=status,
+                error_kind=None if ok else ErrorKind.HTTP_STATUS,
+                error_message=None if ok else f"the receiver answered HTTP {status}",
+                response_snippet=snippet,
+                response_headers=response_headers,
+                retry_after=response.headers.get("retry-after"),
+            )
+
+        return failed(ErrorKind.CONNECT, "could not connect to any vetted address")
 
     async def _read_snippet(self, response: httpx.Response) -> str:
         """Read at most ``snippet_bytes`` of the body and ignore the rest."""

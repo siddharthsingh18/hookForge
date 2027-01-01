@@ -67,6 +67,8 @@ async def _main(settings: Settings) -> None:
         connect_timeout=settings.delivery_connect_timeout_seconds,
         total_timeout=settings.delivery_total_timeout_seconds,
         snippet_bytes=settings.delivery_response_snippet_bytes,
+        max_keepalive_connections=settings.delivery_max_keepalive_connections,
+        keepalive_expiry=settings.delivery_keepalive_expiry_seconds,
     )
     instrument_http_client(sender.client)
     sessions = create_session_factory(engine)
