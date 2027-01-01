@@ -31,6 +31,7 @@ from relay.core.middleware import RequestContextMiddleware
 from relay.core.redis import create_redis
 from relay.core.telemetry import configure_tracing, instrument_app, instrument_engine
 from relay.db.session import create_engine, create_session_factory
+from relay.services import api_keys as api_key_service
 
 log = get_logger("relay.api")
 
@@ -56,6 +57,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         try:
             yield
         finally:
+            try:
+                await api_key_service.flush_last_used_at(app.state.session_factory, redis)
+            except Exception as exc:
+                log.warning("api.last_used_flush_failed", error=type(exc).__name__)
             await redis.aclose()
             await engine.dispose()
             if tracer_provider is not None:

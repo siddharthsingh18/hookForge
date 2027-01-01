@@ -16,12 +16,13 @@ stops deliveries.
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
 
+from redis.asyncio import Redis
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from relay.core.config import Settings
 from relay.core.crypto import SecretBox
 from relay.core.logging import get_logger
-from relay.services import demo, retention
+from relay.services import api_keys, demo, retention
 from relay.worker.loop import Worker
 
 log = get_logger("relay.maintenance")
@@ -38,22 +39,28 @@ class MaintenanceWorker(Worker):
         sessions: async_sessionmaker[AsyncSession],
         settings: Settings,
         box: SecretBox,
+        redis: Redis | None = None,
         clock: Callable[[], datetime] = utc_now,
     ) -> None:
         super().__init__(poll_interval=settings.maintenance_interval_seconds)
         self._sessions = sessions
         self._settings = settings
         self._box = box
+        self._redis = redis
         self._clock = clock
 
     async def tick(self) -> bool:
         now = self._clock()
+        if self._redis is not None:
+            await self._run(
+                "api_key_last_used", api_keys.flush_last_used_at(self._sessions, self._redis)
+            )
         await self._run("retention", self._retention(now))
         if self._settings.demo_mode:
             await self._run("demo", self._demo(now))
         return False  # always wait for the next interval
 
-    async def _run(self, step: str, work: Awaitable[None]) -> None:
+    async def _run(self, step: str, work: Awaitable[object]) -> None:
         try:
             await work
         except Exception:
@@ -76,3 +83,25 @@ class MaintenanceWorker(Worker):
             exists = await demo.demo_account_exists(session, self._settings)
         if not exists:
             await demo.seed_demo(self._sessions, settings=self._settings, box=self._box, now=now)
+
+
+class ApiKeyUsageFlusher(Worker):
+    """Flushes debounced API key ``last_used_at`` timestamps from Redis to Postgres."""
+
+    def __init__(
+        self,
+        *,
+        sessions: async_sessionmaker[AsyncSession],
+        redis: Redis,
+        poll_interval: float,
+    ) -> None:
+        super().__init__(poll_interval=poll_interval)
+        self._sessions = sessions
+        self._redis = redis
+
+    async def tick(self) -> bool:
+        try:
+            await api_keys.flush_last_used_at(self._sessions, self._redis)
+        except Exception:
+            log.exception("api_keys.last_used_flush_failed")
+        return False

@@ -182,10 +182,20 @@ class ApiKeyContext:
     api_key_id: uuid.UUID
 
 
-async def api_key_context(request: Request, session: SessionDep) -> ApiKeyContext:
+async def api_key_context(
+    request: Request, session: SessionDep, redis: RedisDep, settings: SettingsDep
+) -> ApiKeyContext:
     key = _bearer_token(request)
     api_key = (
-        await api_key_service.authenticate_api_key(session, key, now=utc_now()) if key else None
+        await api_key_service.authenticate_api_key(
+            session,
+            key,
+            now=utc_now(),
+            redis=redis,
+            cache_ttl_seconds=settings.api_key_cache_ttl_seconds,
+        )
+        if key
+        else None
     )
     if api_key is None:
         raise AppError(

@@ -7,7 +7,7 @@ from typing import Annotated
 from fastapi import APIRouter
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
-from relay.api.deps import EditorDep, OrgDep, SessionDep, SettingsDep, utc_now
+from relay.api.deps import EditorDep, OrgDep, RedisDep, SessionDep, SettingsDep, utc_now
 from relay.services import api_keys as api_key_service
 
 router = APIRouter(prefix="/api-keys", tags=["api keys"])
@@ -55,11 +55,19 @@ async def create_api_key(
 
 
 @router.delete("/{key_id}", status_code=204)
-async def revoke_api_key(key_id: uuid.UUID, context: EditorDep, session: SessionDep) -> None:
+async def revoke_api_key(
+    key_id: uuid.UUID,
+    context: EditorDep,
+    session: SessionDep,
+    redis: RedisDep,
+    settings: SettingsDep,
+) -> None:
     await api_key_service.revoke_api_key(
         session,
         org_id=context.org_id,
         key_id=key_id,
         actor_user_id=context.user.id,
         now=utc_now(),
+        redis=redis,
+        cache_ttl_seconds=settings.api_key_cache_ttl_seconds,
     )
