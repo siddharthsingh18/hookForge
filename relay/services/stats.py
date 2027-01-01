@@ -59,8 +59,7 @@ _SERIES = text(
     org_attempts AS (
         SELECT a.started_at, a.error_kind, a.duration_ms
         FROM attempts a
-        JOIN deliveries d ON d.id = a.delivery_id
-        WHERE d.org_id = :org_id AND a.started_at >= :since
+        WHERE a.org_id = :org_id AND a.started_at >= :since
     )
     SELECT b.start,
            count(o.started_at) FILTER (WHERE o.error_kind IS NULL) AS succeeded,
@@ -82,7 +81,7 @@ _PER_ENDPOINT = text(
            count(*) FILTER (WHERE a.error_kind IS NOT NULL) AS failed
     FROM attempts a
     JOIN deliveries d ON d.id = a.delivery_id
-    WHERE d.org_id = :org_id AND a.started_at >= :since
+    WHERE a.org_id = :org_id AND a.started_at >= :since
     GROUP BY d.endpoint_id, date_trunc('hour', a.started_at, 'UTC')
     """
 )
@@ -93,8 +92,7 @@ _TOTALS = text(
            count(*) FILTER (WHERE a.error_kind IS NULL) AS successes,
            percentile_cont(0.95) WITHIN GROUP (ORDER BY a.duration_ms) AS p95_ms
     FROM attempts a
-    JOIN deliveries d ON d.id = a.delivery_id
-    WHERE d.org_id = :org_id AND a.started_at >= :since
+    WHERE a.org_id = :org_id AND a.started_at >= :since
     """
 )
 

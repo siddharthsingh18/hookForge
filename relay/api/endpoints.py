@@ -1,27 +1,32 @@
 """Endpoint management routes (dashboard)."""
 
+import json
 import uuid
 from datetime import datetime, timedelta
 from typing import Annotated
 
 from fastapi import APIRouter
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
+from redis.exceptions import RedisError
 
 from relay.api.deps import (
     EditorDep,
     OrgContext,
     OrgDep,
+    RedisDep,
     SecretBoxDep,
     SessionDep,
     SettingsDep,
     utc_now,
 )
+from relay.core.logging import get_logger
 from relay.domain.enums import BreakerState, EndpointStatus
 from relay.services import endpoints as endpoint_service
 from relay.services import events as event_service
 from relay.services.endpoints import Actor
 
 router = APIRouter(prefix="/endpoints", tags=["endpoints"])
+log = get_logger("relay.endpoints")
 
 EventType = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9_.\-]{1,200}$")]
 EventTypes = Annotated[list[EventType], Field(max_length=100)]
@@ -119,12 +124,24 @@ class EndpointHealthOut(BaseModel):
 
 # Declared before /{endpoint_id} so "health" is not read as an id.
 @router.get("/health")
-async def endpoint_health(context: OrgDep, session: SessionDep) -> list[EndpointHealthOut]:
+async def endpoint_health(
+    context: OrgDep, session: SessionDep, redis: RedisDep, settings: SettingsDep
+) -> list[EndpointHealthOut]:
     """Success rate and p95 latency of each endpoint over the last 24 hours."""
+    cache_key = f"stats:endpoint_health:{context.org_id}"
+    ttl = settings.stats_cache_ttl_seconds
+    if ttl > 0:
+        try:
+            cached = await redis.get(cache_key)
+            if cached is not None:
+                return [EndpointHealthOut.model_validate(item) for item in json.loads(cached)]
+        except (RedisError, ValueError, TypeError) as exc:
+            log.warning("endpoints.health_cache_read_failed", error=type(exc).__name__)
+
     health = await endpoint_service.endpoint_health(
         session, context.org_id, since=utc_now() - timedelta(hours=24)
     )
-    return [
+    out = [
         EndpointHealthOut(
             endpoint_id=item.endpoint_id,
             attempts=item.attempts,
@@ -134,6 +151,16 @@ async def endpoint_health(context: OrgDep, session: SessionDep) -> list[Endpoint
         )
         for item in health
     ]
+    if ttl > 0:
+        try:
+            await redis.set(
+                cache_key,
+                json.dumps([item.model_dump(mode="json") for item in out]),
+                ex=ttl,
+            )
+        except RedisError as exc:
+            log.warning("endpoints.health_cache_write_failed", error=type(exc).__name__)
+    return out
 
 
 @router.get("/{endpoint_id}")
@@ -163,8 +190,17 @@ async def update_endpoint(
 
 
 @router.delete("/{endpoint_id}", status_code=204)
-async def delete_endpoint(endpoint_id: uuid.UUID, context: EditorDep, session: SessionDep) -> None:
+async def delete_endpoint(
+    endpoint_id: uuid.UUID, context: EditorDep, session: SessionDep, redis: RedisDep
+) -> None:
     await endpoint_service.delete_endpoint(session, _actor(context), endpoint_id)
+    try:
+        await redis.delete(
+            f"stats:overview:{context.org_id}",
+            f"stats:endpoint_health:{context.org_id}",
+        )
+    except RedisError as exc:
+        log.warning("endpoints.cache_invalidate_failed", error=type(exc).__name__)
 
 
 @router.post("/{endpoint_id}/pause")

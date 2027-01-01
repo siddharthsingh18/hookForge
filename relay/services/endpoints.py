@@ -282,7 +282,7 @@ _HEALTH = text(
            percentile_cont(0.95) WITHIN GROUP (ORDER BY a.duration_ms) AS p95_ms
     FROM attempts a
     JOIN deliveries d ON d.id = a.delivery_id
-    WHERE d.org_id = :org_id AND a.started_at >= :since
+    WHERE a.org_id = :org_id AND a.started_at >= :since
     GROUP BY d.endpoint_id
     """
 )

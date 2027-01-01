@@ -5,11 +5,14 @@ from datetime import datetime
 
 from fastapi import APIRouter
 from pydantic import BaseModel, Field
+from redis.exceptions import RedisError
 
-from relay.api.deps import OrgDep, SessionDep, utc_now
+from relay.api.deps import OrgDep, RedisDep, SessionDep, SettingsDep, utc_now
+from relay.core.logging import get_logger
 from relay.services import stats as stats_service
 
 router = APIRouter(prefix="/stats", tags=["stats"])
+log = get_logger("relay.stats")
 
 
 class BucketOut(BaseModel):
@@ -42,10 +45,22 @@ class OverviewOut(BaseModel):
 
 
 @router.get("/overview")
-async def overview(context: OrgDep, session: SessionDep) -> OverviewOut:
+async def overview(
+    context: OrgDep, session: SessionDep, redis: RedisDep, settings: SettingsDep
+) -> OverviewOut:
     """Delivery activity over the last 24 hours, hour by hour."""
+    cache_key = f"stats:overview:{context.org_id}"
+    ttl = settings.stats_cache_ttl_seconds
+    if ttl > 0:
+        try:
+            cached = await redis.get(cache_key)
+            if cached is not None:
+                return OverviewOut.model_validate_json(cached)
+        except (RedisError, ValueError) as exc:
+            log.warning("stats.cache_read_failed", error=type(exc).__name__)
+
     data = await stats_service.overview(session, context.org_id, now=utc_now())
-    return OverviewOut(
+    out = OverviewOut(
         since=data.since,
         buckets=[
             BucketOut(start=b.start, succeeded=b.succeeded, failed=b.failed, p95_ms=b.p95_ms)
@@ -62,3 +77,9 @@ async def overview(context: OrgDep, session: SessionDep) -> OverviewOut:
         success_rate=data.successes / data.attempts if data.attempts else None,
         p95_ms=data.p95_ms,
     )
+    if ttl > 0:
+        try:
+            await redis.set(cache_key, out.model_dump_json(), ex=ttl)
+        except RedisError as exc:
+            log.warning("stats.cache_write_failed", error=type(exc).__name__)
+    return out
