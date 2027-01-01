@@ -203,9 +203,17 @@ class DeliveryProcessor:
             if endpoint.rate_limit_per_sec is not None:
                 wait = await self._rate_limit_wait(endpoint.id, endpoint.rate_limit_per_sec)
                 if wait > 0:
-                    await self._postpone(
-                        session, delivery_id, now + timedelta(seconds=wait), reason="rate_limit"
+                    retry_at = now + timedelta(seconds=wait)
+                    await session.execute(
+                        update(Endpoint)
+                        .where(Endpoint.id == endpoint.id)
+                        .values(
+                            throttled_until=func.greatest(
+                                func.coalesce(Endpoint.throttled_until, retry_at), retry_at
+                            )
+                        )
                     )
+                    await self._postpone(session, delivery_id, retry_at, reason="rate_limit")
                     return None
 
             if permission.kind is PermissionKind.PROBE:
@@ -240,17 +248,12 @@ class DeliveryProcessor:
                 secrets = []
 
             # Numbered over the delivery's whole life. `delivery.attempts` restarts
-            # when a delivery is replayed (it drives the retry schedule), but the
-            # log must never show two different "attempt 1" entries.
-            attempts_so_far = await session.scalar(
-                select(func.count()).select_from(Attempt).where(Attempt.delivery_id == delivery.id)
-            )
-            attempts_so_far = int(attempts_so_far or 0)
-
+            # when a delivery is replayed (it drives the retry schedule), while
+            # `delivery.total_attempts` grows monotonically across replays.
             return _Job(
                 delivery_id=delivery.id,
                 endpoint_id=endpoint.id,
-                attempt_number=attempts_so_far + 1,
+                attempt_number=delivery.total_attempts + 1,
                 url=endpoint.url,
                 body=build_body(event.id, event.type, event.created_at, event.payload),
                 message_id=str(event.id),
@@ -327,15 +330,38 @@ class DeliveryProcessor:
         self, job: _Job, started_at: datetime, request_headers: dict[str, str], result: SendResult
     ) -> None:
         async with self._sessions() as session:
-            # Lock order is always endpoint, then delivery. Locking the endpoint
-            # serialises breaker updates from deliveries that finish together.
-            endpoint = await session.scalar(
-                select(Endpoint).where(Endpoint.id == job.endpoint_id).with_for_update()
-            )
+            # Healthy no-op successes (closed breaker with 0 failures) avoid
+            # locking the endpoint row, so concurrent deliveries don't serialize
+            # on it. Failures and non-healthy states always acquire the endpoint
+            # row lock FIRST (endpoint -> delivery) to preserve lock ordering.
+            endpoint: Endpoint | None = None
+            lock_endpoint = not result.succeeded
+            if not lock_endpoint:
+                state_row = (
+                    await session.execute(
+                        select(Endpoint.breaker_state, Endpoint.consecutive_failures).where(
+                            Endpoint.id == job.endpoint_id
+                        )
+                    )
+                ).first()
+                if state_row is None:
+                    return  # deleted while we were sending
+                lock_endpoint = (
+                    state_row.breaker_state != BreakerState.CLOSED
+                    or state_row.consecutive_failures > 0
+                )
+
+            if lock_endpoint:
+                endpoint = await session.scalar(
+                    select(Endpoint).where(Endpoint.id == job.endpoint_id).with_for_update()
+                )
+                if endpoint is None:
+                    return  # deleted while we were sending
+
             delivery = await session.scalar(
                 select(Delivery).where(Delivery.id == job.delivery_id).with_for_update()
             )
-            if endpoint is None or delivery is None:
+            if delivery is None:
                 return  # deleted while we were sending
 
             now = self._clock()
@@ -352,6 +378,7 @@ class DeliveryProcessor:
                     response_headers=result.response_headers,
                 )
             )
+            delivery.total_attempts = max(delivery.total_attempts + 1, job.attempt_number)
 
             # If our lease expired and the sweeper handed the delivery to another
             # worker, the attempt is still logged, but its state is theirs now.
@@ -362,26 +389,27 @@ class DeliveryProcessor:
             if still_ours:
                 self._apply_outcome(delivery, result, now)
 
-            snapshot = BreakerSnapshot(
-                BreakerState(endpoint.breaker_state),
-                endpoint.consecutive_failures,
-                endpoint.breaker_opened_at,
-            )
-            updated = (
-                self._breaker.on_success(snapshot)
-                if result.succeeded
-                else self._breaker.on_failure(snapshot, now)
-            )
-            endpoint.breaker_state = updated.state
-            endpoint.consecutive_failures = updated.consecutive_failures
-            endpoint.breaker_opened_at = updated.changed_at
-            if updated.state is BreakerState.OPEN and snapshot.state is not BreakerState.OPEN:
-                log.warning(
-                    "breaker.opened",
-                    endpoint_id=str(endpoint.id),
-                    org_id=str(endpoint.org_id),
-                    consecutive_failures=updated.consecutive_failures,
+            if endpoint is not None:
+                snapshot = BreakerSnapshot(
+                    BreakerState(endpoint.breaker_state),
+                    endpoint.consecutive_failures,
+                    endpoint.breaker_opened_at,
                 )
+                updated = (
+                    self._breaker.on_success(snapshot)
+                    if result.succeeded
+                    else self._breaker.on_failure(snapshot, now)
+                )
+                endpoint.breaker_state = updated.state
+                endpoint.consecutive_failures = updated.consecutive_failures
+                endpoint.breaker_opened_at = updated.changed_at
+                if updated.state is BreakerState.OPEN and snapshot.state is not BreakerState.OPEN:
+                    log.warning(
+                        "breaker.opened",
+                        endpoint_id=str(endpoint.id),
+                        org_id=str(endpoint.org_id),
+                        consecutive_failures=updated.consecutive_failures,
+                    )
 
             await session.commit()
 

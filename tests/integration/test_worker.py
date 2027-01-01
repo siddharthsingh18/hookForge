@@ -699,17 +699,20 @@ async def test_after_the_cooldown_a_successful_probe_closes_the_breaker(
     await pipeline.tick(processor)
     assert (await endpoint_row(session)).breaker_state == "open"
 
-    # The cool-down passes.
+    # The cool-down passes: only one probe delivery is claimed to test recovery.
     await session.execute(
         text("UPDATE endpoints SET breaker_opened_at = now() - interval '61 seconds'")
     )
     await make_everything_due(session)
-    await pipeline.tick(processor)
+    assert await pipeline.tick(processor) == 1
 
     endpoint = await endpoint_row(session)
     assert endpoint.breaker_state == "closed"
     assert endpoint.consecutive_failures == 0
     assert endpoint.breaker_opened_at is None
+
+    # Once the probe closes the breaker, the next tick drains the waiting backlog.
+    assert await pipeline.tick(processor) == 3
     assert {d.status for d in await deliveries(session)} == {"succeeded"}
 
 
