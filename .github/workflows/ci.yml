@@ -101,12 +101,18 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - name: Check and test the Prometheus alert rules
+      - name: Check and test Prometheus and Alertmanager configs
         run: |
-          docker run --rm -v "$PWD/infra/observability/prometheus:/p" -w /p \
+          docker run --rm -v "$PWD/infra/observability/prometheus:/p:ro" -w /p \
             --entrypoint promtool prom/prometheus:v3.16.0 check rules alerts.yml
-          docker run --rm -v "$PWD/infra/observability/prometheus:/p" -w /p \
+          docker run --rm -v "$PWD/infra/observability/prometheus:/p:ro" -w /p \
             --entrypoint promtool prom/prometheus:v3.16.0 test rules alerts.test.yml
+          docker run --rm -v "$PWD/infra/observability/alertmanager:/a:ro" -w /a \
+            --entrypoint amtool prom/alertmanager:v0.28.1 check-config alertmanager.yml
+          docker run --rm -v "$PWD/infra/observability/alertmanager:/a:ro" -w /a \
+            --entrypoint amtool prom/alertmanager:v0.28.1 config routes test --config.file=alertmanager.yml severity=page | grep -qx "pager-oncall"
+          docker run --rm -v "$PWD/infra/observability/alertmanager:/a:ro" -w /a \
+            --entrypoint amtool prom/alertmanager:v0.28.1 config routes test --config.file=alertmanager.yml severity=notify | grep -qx "team-ops-chat"
 
   secrets:
     name: Secret scan

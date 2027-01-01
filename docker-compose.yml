@@ -131,6 +131,19 @@ services:
     ports:
       - "127.0.0.1:16686:16686"
 
+  # Alertmanager: http://localhost:9093 (placeholder routing/grouping/inhibition)
+  alertmanager:
+    image: prom/alertmanager:v0.28.1
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:9093:9093"
+    command:
+      - --config.file=/etc/alertmanager/alertmanager.yml
+      - --storage.path=/alertmanager
+    volumes:
+      - ./infra/observability/alertmanager/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
+      - alertmanagerdata:/alertmanager
+
   # Metrics: http://localhost:9090 (alerts under Status > Alerts)
   prometheus:
     image: prom/prometheus:v3.16.0
@@ -146,6 +159,8 @@ services:
         condition: service_healthy
       collector:
         condition: service_healthy
+      alertmanager:
+        condition: service_started
 
   # Dashboards: http://localhost:3000 (no login needed locally)
   grafana:
@@ -171,3 +186,4 @@ services:
 volumes:
   pgdata:
   promdata:
+  alertmanagerdata:
