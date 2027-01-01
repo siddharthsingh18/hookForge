@@ -164,14 +164,13 @@ def parse_target(url: str, *, require_https: bool) -> Target:
     return Target(scheme, host, port if port is not None else _DEFAULT_PORTS[scheme])
 
 
-async def resolve_and_check(
+async def _resolve_checked_ips(
     url: str,
     policy: AddressPolicy,
     resolver: Resolver,
     *,
     require_https: bool,
-) -> ResolvedTarget:
-    """Validate ``url`` and return the vetted IP address to connect to."""
+) -> tuple[Target, tuple[str, ...]]:
     target = parse_target(url, require_https=require_https)
 
     try:
@@ -188,4 +187,29 @@ async def resolve_and_check(
 
     # Every address must pass, not just the one we would pick.
     checked = [policy.check(address) for address in addresses]
-    return ResolvedTarget(target.scheme, target.host, target.port, str(checked[0]))
+    unique_ips = tuple(dict.fromkeys(str(ip) for ip in checked))
+    return target, unique_ips
+
+
+async def resolve_and_check(
+    url: str,
+    policy: AddressPolicy,
+    resolver: Resolver,
+    *,
+    require_https: bool,
+) -> ResolvedTarget:
+    """Validate ``url`` and return the first vetted IP address to connect to."""
+    target, ips = await _resolve_checked_ips(url, policy, resolver, require_https=require_https)
+    return ResolvedTarget(target.scheme, target.host, target.port, ips[0])
+
+
+async def resolve_and_check_all(
+    url: str,
+    policy: AddressPolicy,
+    resolver: Resolver,
+    *,
+    require_https: bool,
+) -> tuple[ResolvedTarget, ...]:
+    """Validate ``url`` and return every vetted IP address in resolver order."""
+    target, ips = await _resolve_checked_ips(url, policy, resolver, require_https=require_https)
+    return tuple(ResolvedTarget(target.scheme, target.host, target.port, ip) for ip in ips)
