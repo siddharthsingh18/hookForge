@@ -23,8 +23,9 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from relay.core import security
+from relay.core import security, totp
 from relay.core.config import Settings
+from relay.core.crypto import SecretBox
 from relay.core.email import EmailMessage, EmailSender
 from relay.core.errors import AppError
 from relay.core.logging import get_logger
@@ -32,6 +33,7 @@ from relay.core.security import AccessClaims
 from relay.db.models import (
     EmailVerificationToken,
     Membership,
+    MfaRecoveryCode,
     Organization,
     PasswordResetToken,
     RefreshToken,
@@ -585,4 +587,260 @@ async def change_password(
     )
     await session.commit()
     await session.refresh(user)
+    return user
+
+
+# ------------------------------------------------------------------------- MFA
+def _totp_used_key(user_id: uuid.UUID, step: int) -> str:
+    return f"auth:totp:used:{user_id}:{step}"
+
+
+def _mfa_challenge_used_key(jti: uuid.UUID) -> str:
+    return f"auth:mfa:used:{jti}"
+
+
+async def _verify_totp_or_recovery(
+    session: AsyncSession,
+    *,
+    user: User,
+    code: str,
+    box: SecretBox,
+    now: datetime,
+    redis: Redis | None = None,
+    allow_recovery: bool = True,
+) -> bool:
+    if user.mfa_secret_encrypted is not None:
+        secret = box.decrypt(user.mfa_secret_encrypted, context=f"mfa:{user.id}")
+        matched_step = totp.verify_totp(secret, code, now=now)
+        if matched_step is not None:
+            if redis is not None:
+                try:
+                    fresh = await redis.set(
+                        _totp_used_key(user.id, matched_step), "1", ex=120, nx=True
+                    )
+                    if not fresh:
+                        return False
+                except RedisError as exc:
+                    log.warning("auth.redis_totp_guard_failed", error=type(exc).__name__)
+            return True
+
+    if not allow_recovery:
+        return False
+
+    normalized = totp.normalize_recovery_code(code)
+    if not normalized:
+        return False
+    code_hash = security.hash_token(normalized)
+    claimed = (
+        await session.execute(
+            update(MfaRecoveryCode)
+            .where(
+                MfaRecoveryCode.user_id == user.id,
+                MfaRecoveryCode.code_hash == code_hash,
+                MfaRecoveryCode.used_at.is_(None),
+            )
+            .values(used_at=now)
+            .returning(MfaRecoveryCode.id)
+        )
+    ).first()
+    return claimed is not None
+
+
+async def _replace_recovery_codes(session: AsyncSession, user_id: uuid.UUID) -> list[str]:
+    await session.execute(delete(MfaRecoveryCode).where(MfaRecoveryCode.user_id == user_id))
+    codes = totp.generate_recovery_codes()
+    for code in codes:
+        session.add(
+            MfaRecoveryCode(
+                user_id=user_id,
+                code_hash=security.hash_token(totp.normalize_recovery_code(code)),
+            )
+        )
+    return codes
+
+
+async def setup_mfa(
+    session: AsyncSession,
+    *,
+    user: User,
+    password: str,
+    box: SecretBox,
+) -> tuple[str, str]:
+    ok = await asyncio.to_thread(security.verify_password, user.password_hash, password)
+    if not ok:
+        raise _invalid_credentials()
+    if user.mfa_enabled:
+        raise AppError(409, "mfa_already_enabled", "MFA is already enabled on this account.")
+    secret = totp.generate_secret()
+    user.mfa_secret_encrypted = box.encrypt(secret, context=f"mfa:{user.id}")
+    await session.commit()
+    return secret, totp.provisioning_uri(secret_b32=secret, account_email=user.email)
+
+
+async def enable_mfa(
+    session: AsyncSession,
+    *,
+    user: User,
+    code: str,
+    box: SecretBox,
+    now: datetime,
+    redis: Redis | None = None,
+) -> tuple[User, list[str]]:
+    if user.mfa_enabled:
+        raise AppError(409, "mfa_already_enabled", "MFA is already enabled on this account.")
+    if user.mfa_secret_encrypted is None:
+        raise AppError(400, "mfa_not_initialized", "Start MFA setup before enabling it.")
+    valid = await _verify_totp_or_recovery(
+        session,
+        user=user,
+        code=code,
+        box=box,
+        now=now,
+        redis=redis,
+        allow_recovery=False,
+    )
+    if not valid:
+        raise AppError(401, "invalid_mfa_code", "The authentication code is invalid.")
+    user.mfa_enabled = True
+    user.token_version += 1
+    await session.execute(
+        update(RefreshToken)
+        .where(RefreshToken.user_id == user.id, RefreshToken.revoked_at.is_(None))
+        .values(revoked_at=now)
+    )
+    recovery_codes = await _replace_recovery_codes(session, user.id)
+    await session.commit()
+    await session.refresh(user)
+    return user, recovery_codes
+
+
+async def disable_mfa(
+    session: AsyncSession,
+    *,
+    user: User,
+    password: str,
+    code: str,
+    box: SecretBox,
+    now: datetime,
+    redis: Redis | None = None,
+) -> User:
+    ok = await asyncio.to_thread(security.verify_password, user.password_hash, password)
+    if not ok:
+        raise _invalid_credentials()
+    if not user.mfa_enabled:
+        raise AppError(400, "mfa_not_enabled", "MFA is not enabled on this account.")
+    valid = await _verify_totp_or_recovery(
+        session, user=user, code=code, box=box, now=now, redis=redis
+    )
+    if not valid:
+        raise AppError(401, "invalid_mfa_code", "The authentication code is invalid.")
+    user.mfa_enabled = False
+    user.mfa_secret_encrypted = None
+    user.token_version += 1
+    await session.execute(delete(MfaRecoveryCode).where(MfaRecoveryCode.user_id == user.id))
+    await session.execute(
+        update(RefreshToken)
+        .where(RefreshToken.user_id == user.id, RefreshToken.revoked_at.is_(None))
+        .values(revoked_at=now)
+    )
+    await session.commit()
+    await session.refresh(user)
+    return user
+
+
+async def regenerate_mfa_recovery_codes(
+    session: AsyncSession,
+    *,
+    user: User,
+    password: str,
+    code: str,
+    box: SecretBox,
+    now: datetime,
+    redis: Redis | None = None,
+) -> list[str]:
+    ok = await asyncio.to_thread(security.verify_password, user.password_hash, password)
+    if not ok:
+        raise _invalid_credentials()
+    if not user.mfa_enabled:
+        raise AppError(400, "mfa_not_enabled", "MFA is not enabled on this account.")
+    valid = await _verify_totp_or_recovery(
+        session, user=user, code=code, box=box, now=now, redis=redis
+    )
+    if not valid:
+        raise AppError(401, "invalid_mfa_code", "The authentication code is invalid.")
+    codes = await _replace_recovery_codes(session, user.id)
+    await session.commit()
+    return codes
+
+
+async def verify_user_mfa_code(
+    session: AsyncSession,
+    *,
+    user: User,
+    code: str,
+    box: SecretBox,
+    now: datetime,
+    redis: Redis | None = None,
+) -> None:
+    if not user.mfa_enabled:
+        raise AppError(400, "mfa_not_enabled", "MFA is not enabled on this account.")
+    valid = await _verify_totp_or_recovery(
+        session, user=user, code=code, box=box, now=now, redis=redis
+    )
+    if not valid:
+        raise AppError(401, "invalid_mfa_code", "The authentication code is invalid.")
+
+
+async def verify_mfa_login_challenge(
+    session: AsyncSession,
+    *,
+    mfa_token: str,
+    code: str,
+    settings: Settings,
+    box: SecretBox,
+    now: datetime,
+    redis: Redis | None = None,
+) -> User:
+    try:
+        claims = security.decode_mfa_challenge_token(
+            mfa_token, secret=settings.jwt_secret.get_secret_value()
+        )
+    except security.InvalidTokenError as exc:
+        raise AppError(401, "invalid_mfa_token", "MFA verification expired. Log in again.") from exc
+
+    if redis is not None:
+        try:
+            if await redis.exists(_mfa_challenge_used_key(claims.jti)):
+                raise AppError(401, "invalid_mfa_token", "MFA verification expired. Log in again.")
+        except RedisError as exc:
+            log.warning("auth.redis_mfa_challenge_failed", error=type(exc).__name__)
+
+    used_in_db = await session.scalar(
+        select(RevokedAccessToken.jti).where(RevokedAccessToken.jti == claims.jti)
+    )
+    if used_in_db is not None:
+        raise AppError(401, "invalid_mfa_token", "MFA verification expired. Log in again.")
+
+    user = await session.get(User, claims.user_id)
+    if user is None or not user.mfa_enabled:
+        raise AppError(401, "invalid_mfa_token", "MFA verification expired. Log in again.")
+
+    await verify_user_mfa_code(session, user=user, code=code, box=box, now=now, redis=redis)
+
+    # Consume challenge jti atomically so replay is impossible even without Redis.
+    inserted = await session.execute(
+        pg_insert(RevokedAccessToken)
+        .values(jti=claims.jti, expires_at=max(claims.expires_at, now))
+        .on_conflict_do_nothing(index_elements=[RevokedAccessToken.jti])
+    )
+    await session.commit()
+    if inserted.rowcount == 0:  # type: ignore[attr-defined]
+        raise AppError(401, "invalid_mfa_token", "MFA verification expired. Log in again.")
+
+    if redis is not None:
+        ttl = max(1, int((claims.expires_at - now).total_seconds()))
+        try:
+            await redis.set(_mfa_challenge_used_key(claims.jti), "1", ex=ttl)
+        except RedisError as exc:
+            log.warning("auth.redis_mfa_challenge_write_failed", error=type(exc).__name__)
     return user

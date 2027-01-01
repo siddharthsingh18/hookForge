@@ -20,12 +20,14 @@ from relay.api.deps import (
     CurrentUser,
     EmailSenderDep,
     RedisDep,
+    SecretBoxDep,
     SessionDep,
     SettingsDep,
     extract_access_token,
     utc_now,
     verify_origin,
 )
+from relay.core import security
 from relay.core.config import Settings
 from relay.core.errors import AppError
 from relay.core.throttle import throttle
@@ -67,6 +69,39 @@ class RegisterRequest(BaseModel):
 class LoginRequest(BaseModel):
     email: EmailStr
     password: str = Field(min_length=1, max_length=128)
+    mfa_code: str | None = Field(default=None, min_length=6, max_length=32)
+
+
+class MfaChallengeOut(BaseModel):
+    mfa_required: bool = True
+    mfa_token: str
+
+
+class MfaVerifyRequest(BaseModel):
+    mfa_token: Annotated[str, StringConstraints(min_length=1, max_length=2000)]
+    code: Annotated[str, StringConstraints(strip_whitespace=True, min_length=6, max_length=32)]
+
+
+class MfaPasswordRequest(BaseModel):
+    password: str = Field(min_length=1, max_length=128)
+
+
+class MfaCodeRequest(BaseModel):
+    code: Annotated[str, StringConstraints(strip_whitespace=True, min_length=6, max_length=32)]
+
+
+class MfaPasswordAndCodeRequest(BaseModel):
+    password: str = Field(min_length=1, max_length=128)
+    code: Annotated[str, StringConstraints(strip_whitespace=True, min_length=6, max_length=32)]
+
+
+class MfaSetupOut(BaseModel):
+    secret: str
+    otpauth_uri: str
+
+
+class MfaRecoveryCodesOut(BaseModel):
+    recovery_codes: list[str]
 
 
 class VerifyEmailRequest(BaseModel):
@@ -212,7 +247,11 @@ async def register(
     return await _session_out(session, user)
 
 
-@router.post("/login")
+@router.post(
+    "/login",
+    response_model=SessionOut | MfaChallengeOut,
+    responses={200: {"model": SessionOut}, 202: {"model": MfaChallengeOut}},
+)
 async def login(
     body: LoginRequest,
     request: Request,
@@ -220,7 +259,8 @@ async def login(
     session: SessionDep,
     settings: SettingsDep,
     redis: RedisDep,
-) -> SessionOut:
+    box: SecretBoxDep,
+) -> SessionOut | MfaChallengeOut:
     # Per IP and per account, so one attacker can't lock everyone out and can't
     # hammer one account from a single address.
     email_digest = hashlib.sha256(auth_service.normalize_email(body.email).encode()).hexdigest()
@@ -230,8 +270,54 @@ async def login(
         limit=settings.login_attempts_per_minute,
         window_seconds=60,
     )
+    now = utc_now()
     user = await auth_service.authenticate(session, email=body.email, password=body.password)
-    tokens = await auth_service.start_session(session, user, settings, now=utc_now())
+    if user.mfa_enabled:
+        if body.mfa_code is None:
+            mfa_token = security.create_mfa_challenge_token(
+                user.id,
+                secret=settings.jwt_secret.get_secret_value(),
+                ttl=timedelta(seconds=settings.mfa_challenge_ttl_seconds),
+                now=now,
+            )
+            response.status_code = 202
+            return MfaChallengeOut(mfa_token=mfa_token)
+        await auth_service.verify_user_mfa_code(
+            session, user=user, code=body.mfa_code, box=box, now=now, redis=redis
+        )
+    tokens = await auth_service.start_session(session, user, settings, now=now)
+    _set_session_cookies(response, tokens, settings)
+    return await _session_out(session, user)
+
+
+@router.post("/mfa/verify")
+async def verify_mfa_login(
+    body: MfaVerifyRequest,
+    request: Request,
+    response: Response,
+    session: SessionDep,
+    settings: SettingsDep,
+    redis: RedisDep,
+    box: SecretBoxDep,
+) -> SessionOut:
+    token_digest = hashlib.sha256(body.mfa_token.encode()).hexdigest()[:16]
+    await throttle(
+        redis,
+        f"mfa_verify:{_client_ip(request)}:{token_digest}",
+        limit=10,
+        window_seconds=300,
+    )
+    now = utc_now()
+    user = await auth_service.verify_mfa_login_challenge(
+        session,
+        mfa_token=body.mfa_token,
+        code=body.code,
+        settings=settings,
+        box=box,
+        now=now,
+        redis=redis,
+    )
+    tokens = await auth_service.start_session(session, user, settings, now=now)
     _set_session_cookies(response, tokens, settings)
     return await _session_out(session, user)
 
@@ -392,3 +478,77 @@ async def change_password(
     tokens = await auth_service.start_session(session, updated, settings, now=now)
     _set_session_cookies(response, tokens, settings)
     return await _session_out(session, updated)
+
+
+@router.post("/mfa/setup")
+async def setup_mfa(
+    body: MfaPasswordRequest,
+    user: CurrentUser,
+    session: SessionDep,
+    box: SecretBoxDep,
+) -> MfaSetupOut:
+    secret, uri = await auth_service.setup_mfa(session, user=user, password=body.password, box=box)
+    return MfaSetupOut(secret=secret, otpauth_uri=uri)
+
+
+@router.post("/mfa/enable")
+async def enable_mfa(
+    body: MfaCodeRequest,
+    user: CurrentUser,
+    response: Response,
+    session: SessionDep,
+    redis: RedisDep,
+    settings: SettingsDep,
+    box: SecretBoxDep,
+) -> MfaRecoveryCodesOut:
+    now = utc_now()
+    updated, codes = await auth_service.enable_mfa(
+        session, user=user, code=body.code, box=box, now=now, redis=redis
+    )
+    tokens = await auth_service.start_session(session, updated, settings, now=now)
+    _set_session_cookies(response, tokens, settings)
+    return MfaRecoveryCodesOut(recovery_codes=codes)
+
+
+@router.post("/mfa/disable", status_code=204)
+async def disable_mfa(
+    body: MfaPasswordAndCodeRequest,
+    user: CurrentUser,
+    response: Response,
+    session: SessionDep,
+    redis: RedisDep,
+    settings: SettingsDep,
+    box: SecretBoxDep,
+) -> None:
+    now = utc_now()
+    updated = await auth_service.disable_mfa(
+        session,
+        user=user,
+        password=body.password,
+        code=body.code,
+        box=box,
+        now=now,
+        redis=redis,
+    )
+    tokens = await auth_service.start_session(session, updated, settings, now=now)
+    _set_session_cookies(response, tokens, settings)
+
+
+@router.post("/mfa/recovery-codes/regenerate")
+async def regenerate_recovery_codes(
+    body: MfaPasswordAndCodeRequest,
+    user: CurrentUser,
+    session: SessionDep,
+    redis: RedisDep,
+    box: SecretBoxDep,
+) -> MfaRecoveryCodesOut:
+    codes = await auth_service.regenerate_mfa_recovery_codes(
+        session,
+        user=user,
+        password=body.password,
+        code=body.code,
+        box=box,
+        now=utc_now(),
+        redis=redis,
+    )
+    return MfaRecoveryCodesOut(recovery_codes=codes)
