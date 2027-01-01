@@ -189,4 +189,67 @@ describe("EndpointsPage", () => {
 
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
   });
+
+  it("displays auto-disable reason, lets editors re-enable, and hides re-enable from viewers", async () => {
+    const user = userEvent.setup();
+    const disabledEndpoint: Endpoint = {
+      ...ENDPOINT,
+      status: "disabled",
+      disabled_reason: "http_410_gone",
+      disabled_at: "2026-11-12T10:00:00Z",
+    };
+    const calls = fakeApi({
+      "GET /v1/endpoints": { body: [disabledEndpoint] },
+      "GET /v1/endpoints/health": { body: [] },
+      "POST /v1/endpoints/e1/enable": { body: { ...ENDPOINT, status: "active", disabled_reason: null } },
+    });
+
+    renderPage(<EndpointsPage />, { role: "viewer" });
+    expect(
+      await screen.findByText(/Disabled automatically because the receiver answered 410 Gone/i),
+    ).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Re-enable" })).not.toBeInTheDocument();
+
+    renderPage(<EndpointsPage />, { role: "owner" });
+    await user.click(await screen.findByRole("button", { name: "Re-enable" }));
+    await waitFor(() =>
+      expect(calls.some((c) => c.method === "POST" && c.path === "/v1/endpoints/e1/enable")).toBe(
+        true,
+      ),
+    );
+  });
+
+  it("supports custom headers, masks sensitive header values on cards and edits, and blocks reserved headers", async () => {
+    const user = userEvent.setup();
+    const withHeaders: Endpoint = {
+      ...ENDPOINT,
+      custom_headers: { "X-Webhook-Token": "super-secret-header-value" },
+    };
+    const calls = fakeApi({
+      "GET /v1/endpoints": { body: [withHeaders] },
+      "GET /v1/endpoints/health": { body: [] },
+      "PATCH /v1/endpoints/e1": { body: withHeaders },
+    });
+
+    renderPage(<EndpointsPage />);
+    expect(await screen.findByText(/header: X-Webhook-Token/)).toBeInTheDocument();
+    // Raw value is never exposed on the summary card.
+    expect(screen.queryByText("super-secret-header-value")).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "Edit" }));
+    const dialog = screen.getByRole("dialog", { name: "Edit endpoint" });
+    const valueInput = within(dialog).getByLabelText("Header 1 value");
+    expect(valueInput).toHaveAttribute("type", "password");
+
+    // Reserved header is blocked client-side.
+    await user.click(within(dialog).getByRole("button", { name: "Add header" }));
+    await user.type(within(dialog).getByLabelText("Header 2 name"), "Authorization");
+    await user.type(within(dialog).getByLabelText("Header 2 value"), "Bearer nope");
+    await user.click(within(dialog).getByRole("button", { name: "Save changes" }));
+    expect(await within(dialog).findByRole("alert")).toHaveTextContent(/reserved/i);
+
+    await user.click(within(dialog).getByRole("button", { name: "Remove header 2" }));
+    await user.click(within(dialog).getByRole("button", { name: "Save changes" }));
+    await waitFor(() => expect(calls.some((c) => c.method === "PATCH")).toBe(true));
+  });
 });

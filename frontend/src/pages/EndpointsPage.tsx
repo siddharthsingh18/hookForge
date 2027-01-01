@@ -29,9 +29,11 @@ import { useSpotlight } from "../components/motionkit";
 import { cx } from "../components/ui";
 import { useOverview } from "./OverviewPage";
 import { ApiError, api, fieldErrors } from "../lib/api";
-import { milliseconds, percent, timeAgo } from "../lib/format";
+import { fullDate, milliseconds, percent, timeAgo } from "../lib/format";
 import {
   collect,
+  type CustomHeaderDraft,
+  customHeadersError,
   type Errors,
   eventTypes as checkEventTypes,
   hasErrors,
@@ -74,12 +76,41 @@ function StatusBadge({ endpoint }: { endpoint: Endpoint }) {
   return <Badge tone="green">Active</Badge>;
 }
 
+function disabledReasonLabel(reason: string | null | undefined): string {
+  if (reason === "http_410_gone") {
+    return "Disabled automatically because the receiver answered 410 Gone.";
+  }
+  if (reason === "prolonged_failure") {
+    return "Disabled automatically after prolonged delivery failures.";
+  }
+  return reason
+    ? `Disabled automatically (${reason}).`
+    : "This endpoint was disabled automatically.";
+}
+
 // ------------------------------------------------------------------ create/edit
+interface HeaderRow extends CustomHeaderDraft {
+  id: number;
+  existingMasked: boolean;
+  revealed: boolean;
+}
+
 interface FormValues {
   url: string;
   description: string;
   eventTypes: string;
   rateLimit: string;
+}
+
+function initialHeaderRows(headers?: Record<string, string>): HeaderRow[] {
+  if (!headers) return [];
+  return Object.entries(headers).map(([name, value], idx) => ({
+    id: idx + 1,
+    name,
+    value,
+    existingMasked: true,
+    revealed: false,
+  }));
 }
 
 function EndpointForm({
@@ -98,15 +129,28 @@ function EndpointForm({
     eventTypes: endpoint?.event_types.join(", ") ?? "",
     rateLimit: endpoint?.rate_limit_per_sec?.toString() ?? "",
   });
+  const [headers, setHeaders] = useState<HeaderRow[]>(() =>
+    initialHeaderRows(endpoint?.custom_headers),
+  );
+  const [nextRowId, setNextRowId] = useState(() => (headers.length ? headers.length + 1 : 1));
 
   const save = useMutation({
     mutationFn: () => {
-      const body = {
+      const cleanedHeaders: Record<string, string> = {};
+      for (const row of headers) {
+        const name = row.name.trim();
+        if (name || row.value.trim()) cleanedHeaders[name] = row.value.trim();
+      }
+      const hadExistingHeaders = Object.keys(endpoint?.custom_headers ?? {}).length > 0;
+      const body: Record<string, unknown> = {
         url: values.url.trim(),
         description: values.description.trim(),
         event_types: parseEventTypes(values.eventTypes),
         rate_limit_per_sec: values.rateLimit.trim() ? Number(values.rateLimit) : null,
       };
+      if (Object.keys(cleanedHeaders).length > 0 || (endpoint && hadExistingHeaders)) {
+        body.custom_headers = cleanedHeaders;
+      }
       return endpoint
         ? api<Endpoint>(`/v1/endpoints/${endpoint.id}`, { method: "PATCH", body })
         : api<EndpointCreated>("/v1/endpoints", { method: "POST", body });
@@ -119,7 +163,7 @@ function EndpointForm({
   });
 
   const [clientErrors, setClientErrors] = useState<
-    Errors<"url" | "event_types" | "rate_limit_per_sec">
+    Errors<"url" | "event_types" | "rate_limit_per_sec" | "custom_headers">
   >({});
   // The browser's own checks come first; the server's are shown only when the
   // browser found nothing wrong.
@@ -142,12 +186,30 @@ function EndpointForm({
       setValues((current) => ({ ...current, [key]: event.target.value }));
   }
 
+  function addHeaderRow() {
+    if (headers.length >= 20) return;
+    setHeaders((cur) => [
+      ...cur,
+      { id: nextRowId, name: "", value: "", existingMasked: false, revealed: true },
+    ]);
+    setNextRowId((n) => n + 1);
+  }
+
+  function updateHeaderRow(id: number, patch: Partial<HeaderRow>) {
+    setHeaders((cur) => cur.map((row) => (row.id === id ? { ...row, ...patch } : row)));
+  }
+
+  function removeHeaderRow(id: number) {
+    setHeaders((cur) => cur.filter((row) => row.id !== id));
+  }
+
   function submit(event: FormEvent) {
     event.preventDefault();
     const found = collect({
       url: webhookUrl(values.url),
       event_types: checkEventTypes(parseEventTypes(values.eventTypes)),
       rate_limit_per_sec: optionalRateLimit(values.rateLimit),
+      custom_headers: customHeadersError(headers),
     });
     setClientErrors(found);
     if (hasErrors(found)) {
@@ -176,13 +238,13 @@ function EndpointForm({
       </Field>
       <Field
         label="Event types"
-        hint="Separate with commas. Leave empty to receive every event."
+        hint="Separate with commas (supports * wildcards). Leave empty to receive every event."
         error={errors.event_types}
       >
         {(props) => (
           <Input
             {...props}
-            placeholder="order.paid, order.refunded"
+            placeholder="order.*, user.created"
             value={values.eventTypes}
             onChange={set("eventTypes")}
           />
@@ -204,6 +266,69 @@ function EndpointForm({
           />
         )}
       </Field>
+
+      <div>
+        <div className="mb-1.5 flex items-center justify-between">
+          <span className="text-[13px] font-medium text-fg">Custom headers</span>
+          {headers.length < 20 && (
+            <Button size="sm" variant="ghost" onClick={addHeaderRow}>
+              Add header
+            </Button>
+          )}
+        </div>
+        {headers.length === 0 ? (
+          <p className="text-xs text-fg-3">
+            Optional static headers sent with every delivery (reserved Relay and Webhook-* headers are blocked).
+          </p>
+        ) : (
+          <div className="space-y-2">
+            {headers.map((row, idx) => (
+              <div key={row.id} className="flex flex-wrap items-center gap-2">
+                <Input
+                  aria-label={`Header ${idx + 1} name`}
+                  className="min-w-0 flex-1 font-mono text-xs"
+                  placeholder="X-Tenant-ID"
+                  value={row.name}
+                  onChange={(event) => updateHeaderRow(row.id, { name: event.target.value })}
+                />
+                <Input
+                  aria-label={`Header ${idx + 1} value`}
+                  type={row.existingMasked && !row.revealed ? "password" : "text"}
+                  className="min-w-0 flex-1 font-mono text-xs"
+                  placeholder="Value"
+                  value={row.value}
+                  onChange={(event) =>
+                    updateHeaderRow(row.id, { value: event.target.value, existingMasked: false })
+                  }
+                />
+                {row.existingMasked && (
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    onClick={() => updateHeaderRow(row.id, { revealed: !row.revealed })}
+                  >
+                    {row.revealed ? "Hide" : "Reveal"}
+                  </Button>
+                )}
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  aria-label={`Remove header ${idx + 1}`}
+                  onClick={() => removeHeaderRow(row.id)}
+                >
+                  Remove
+                </Button>
+              </div>
+            ))}
+          </div>
+        )}
+        {errors.custom_headers && (
+          <p role="alert" className="mt-1.5 text-xs text-bad">
+            {errors.custom_headers}
+          </p>
+        )}
+      </div>
+
       {save.isError && !hasFieldError && <ErrorState error={save.error} />}
       <div className="flex justify-end gap-3 pt-2">
         <Button onClick={onDone}>Cancel</Button>
@@ -216,7 +341,7 @@ function EndpointForm({
 }
 
 // -------------------------------------------------------------------------- row
-type Action = "pause" | "resume" | "test" | "rotate-secret" | "delete";
+type Action = "pause" | "resume" | "enable" | "test" | "rotate-secret" | "delete";
 
 function EndpointRow({
   endpoint,
@@ -261,12 +386,17 @@ function EndpointRow({
         setNotice(
           endpoint.status === "active"
             ? "Test event queued. See it under Deliveries."
-            : "Test event queued. It will be sent when this endpoint is resumed.",
+            : "Test event queued. It will be sent when this endpoint is resumed or re-enabled.",
         );
+      }
+      if (action === "enable") {
+        setNotice("Endpoint re-enabled and circuit breaker reset.");
       }
       await queryClient.invalidateQueries({ queryKey: ENDPOINTS_KEY });
     },
   });
+
+  const headerNames = Object.keys(endpoint.custom_headers ?? {});
 
   const rate = health?.success_rate ?? null;
   const rateTone =
@@ -314,8 +444,30 @@ function EndpointRow({
                 max {endpoint.rate_limit_per_sec}/s
               </span>
             )}
+            {headerNames.length > 0 && (
+              <span
+                className="rounded border border-line px-1.5 py-0.5 font-mono text-2xs text-fg-2"
+                title="Custom header values are hidden here"
+              >
+                {headerNames.length === 1
+                  ? `header: ${headerNames[0]}`
+                  : `${headerNames.length} custom headers (${headerNames.join(", ")})`}
+              </span>
+            )}
             <span className="ml-1">created {timeAgo(endpoint.created_at)}</span>
           </div>
+          {endpoint.status === "disabled" && (
+            <p
+              role="status"
+              className="mt-3 rounded-[5px] border-l-[3px] border-l-bad bg-bad-soft px-3 py-2 text-xs text-fg"
+              title={fullDate(endpoint.disabled_at ?? null)}
+            >
+              {disabledReasonLabel(endpoint.disabled_reason)}
+              {endpoint.disabled_at && (
+                <span className="ml-1 text-fg-3">({timeAgo(endpoint.disabled_at)})</span>
+              )}
+            </p>
+          )}
         </div>
 
         <div className="flex shrink-0 items-center gap-6 max-sm:w-full max-sm:justify-between max-sm:gap-4">
@@ -357,6 +509,16 @@ function EndpointRow({
           {endpoint.status === "active" ? (
             <Button size="sm" variant="ghost" icon={<PauseIcon width={13} height={13} />} onClick={() => act.mutate("pause")}>
               Pause
+            </Button>
+          ) : endpoint.status === "disabled" ? (
+            <Button
+              size="sm"
+              variant="secondary"
+              icon={<PlayIcon width={13} height={13} />}
+              busy={act.isPending && act.variables === "enable"}
+              onClick={() => act.mutate("enable")}
+            >
+              Re-enable
             </Button>
           ) : (
             <Button size="sm" variant="ghost" icon={<PlayIcon width={13} height={13} />} onClick={() => act.mutate("resume")}>
@@ -408,8 +570,8 @@ function EndpointRow({
         onConfirm={() => act.mutate("delete")}
         onClose={() => setConfirm(null)}
       >
-        <span className="break-all font-mono text-fg">{endpoint.url}</span> and its delivery history will be removed.
-        This cannot be undone.
+        <span className="break-all font-mono text-fg">{endpoint.url}</span> will stop receiving
+        events and its signing secrets will be removed. Existing delivery history is preserved.
       </ConfirmDialog>
     </li>
   );
