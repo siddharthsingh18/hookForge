@@ -12,6 +12,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from relay import __version__
 from relay.api import (
     api_keys,
+    audit_logs,
     auth,
     deliveries,
     endpoints,
@@ -109,6 +110,7 @@ def create_app(
     v1.include_router(orgs.router)
     v1.include_router(invitations.router)
     v1.include_router(api_keys.router)
+    v1.include_router(audit_logs.router)
     v1.include_router(endpoints.router)
     v1.include_router(events.router)
     v1.include_router(deliveries.router)
