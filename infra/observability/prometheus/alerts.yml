@@ -59,6 +59,20 @@ groups:
             gauges may be stale.
           runbook: docs/runbooks/queue-lag.md
 
+      # Intermittent snapshot failures may succeed just often enough to avoid a
+      # sustained relay_collector_up == 0 page while still producing stale data.
+      - alert: RelayCollectorScrapeErrors
+        expr: sum(increase(relay_collector_scrape_errors_total[10m])) > 0
+        for: 2m
+        labels:
+          severity: notify
+        annotations:
+          summary: "Queue metrics collector is experiencing snapshot errors"
+          description: >-
+            The dedicated queue collector recorded {{ $value | printf "%.0f" }}
+            failed PostgreSQL snapshot refresh(es) over the last 10 minutes.
+          runbook: docs/runbooks/queue-lag.md
+
       # Sudden spike in auto-disabled endpoints often indicates an egress issue
       # or widespread customer webhook misconfiguration.
       - alert: RelayEndpointsAutoDisabledSpike

@@ -111,11 +111,11 @@ tests:
               runbook: docs/runbooks/queue-lag.md
 
   # ------------------------------------------------------------ collector down
-  - name: queue collector failure pages after 2 minutes
+  - name: queue collector failure pages after 2 minutes and clears on recovery
     interval: 1m
     input_series:
       - series: relay_collector_up
-        values: "1x2 0x10"
+        values: "1x2 0x10 1x5"
     alert_rule_test:
       - eval_time: 3m
         alertname: RelayCollectorDown
@@ -131,13 +131,39 @@ tests:
                 relay_collector_up has been 0 for 2 minutes. Queue depth and lag
                 gauges may be stale.
               runbook: docs/runbooks/queue-lag.md
+      - eval_time: 14m
+        alertname: RelayCollectorDown
+        exp_alerts: []
+
+  - name: intermittent collector scrape errors notify operators
+    interval: 1m
+    input_series:
+      - series: relay_collector_scrape_errors_total
+        values: "0x2 2x12"
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: RelayCollectorScrapeErrors
+        exp_alerts: []
+      - eval_time: 6m
+        alertname: RelayCollectorScrapeErrors
+        exp_alerts:
+          - exp_labels:
+              severity: notify
+            exp_annotations:
+              summary: "Queue metrics collector is experiencing snapshot errors"
+              description: >-
+                The dedicated queue collector recorded 2
+                failed PostgreSQL snapshot refresh(es) over the last 10 minutes.
+              runbook: docs/runbooks/queue-lag.md
 
   # ---------------------------------------------------- auto-disabled spike
-  - name: burst of auto-disabled endpoints notifies operators
+  - name: burst of auto-disabled endpoints across reasons notifies operators
     interval: 1m
     input_series:
       - series: 'relay_endpoints_auto_disabled_total{reason="http_410_gone"}'
-        values: "0 0 1 3 6x15"
+        values: "0 0 1 2 3x15"
+      - series: 'relay_endpoints_auto_disabled_total{reason="prolonged_failure"}'
+        values: "0 0 0 1 3x15"
     alert_rule_test:
       - eval_time: 3m
         alertname: RelayEndpointsAutoDisabledSpike
