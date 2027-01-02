@@ -366,3 +366,48 @@ async def test_expired_lock_index_covers_in_flight_deliveries_only(session: Asyn
 async def test_explorer_indexes_are_newest_first(session: AsyncSession) -> None:
     for name in ("ix_deliveries_org_id_created_at", "ix_deliveries_endpoint_id_created_at"):
         assert "created_at DESC" in await _index_definition(session, name)
+
+
+async def test_part_b_index_inventory_and_invalid_cleanup(
+    engine: AsyncEngine, session: AsyncSession
+) -> None:
+    names = set(
+        await session.scalars(text("SELECT indexname FROM pg_indexes WHERE schemaname = 'public'"))
+    )
+    assert "ix_mfa_recovery_codes_user_id" not in names
+    assert "ix_endpoints_org_id" in names
+    assert "ix_email_outbox_retention" in names
+    assert "ix_events_org_id_type_created_at" in names
+    assert "ix_events_created_at" in names
+
+    # Invalid-index cleanup helper detects and removes a real INVALID index left
+    # behind when a CONCURRENTLY build fails (e.g. duplicate values).
+    from relay.db.migration_helpers import drop_invalid_index
+
+    session.add_all([Organization(name="dup-org"), Organization(name="dup-org")])
+    await session.commit()
+
+    async with engine.connect() as conn:
+        conn = await conn.execution_options(isolation_level="AUTOCOMMIT")
+        try:
+            with pytest.raises(IntegrityError):
+                await conn.execute(
+                    text(
+                        "CREATE UNIQUE INDEX CONCURRENTLY ix_test_invalid_probe "
+                        "ON organizations (name)"
+                    )
+                )
+            is_valid = await conn.scalar(
+                text(
+                    "SELECT indisvalid FROM pg_index "
+                    "WHERE indexrelid = 'ix_test_invalid_probe'::regclass"
+                )
+            )
+            assert is_valid is False
+            await conn.run_sync(
+                lambda sync_conn: drop_invalid_index(sync_conn, "ix_test_invalid_probe")
+            )
+            exists = await conn.scalar(text("SELECT to_regclass('public.ix_test_invalid_probe')"))
+            assert exists is None
+        finally:
+            await conn.execute(text("DROP INDEX CONCURRENTLY IF EXISTS ix_test_invalid_probe"))

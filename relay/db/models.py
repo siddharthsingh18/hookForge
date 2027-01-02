@@ -244,7 +244,7 @@ class MfaRecoveryCode(Base):
     __tablename__ = "mfa_recovery_codes"
 
     id: Mapped[UuidPk]
-    user_id: Mapped[uuid.UUID] = mapped_column(_fk("users.id"), index=True)
+    user_id: Mapped[uuid.UUID] = mapped_column(_fk("users.id"))
     code_hash: Mapped[str] = mapped_column(String(64))
     used_at: Mapped[datetime | None]
     created_at: Mapped[CreatedAt]
@@ -342,6 +342,14 @@ class Event(Base):
         # both insert. NULL keys never conflict with each other.
         UniqueConstraint("org_id", "idempotency_key", name="uq_events_org_id_idempotency_key"),
         Index("ix_events_org_id_created_at", "org_id", text("created_at DESC")),
+        Index(
+            "ix_events_org_id_type_created_at",
+            "org_id",
+            "type",
+            text("created_at DESC"),
+            text("id DESC"),
+        ),
+        Index("ix_events_created_at", "created_at"),
     )
 
 
@@ -528,6 +536,11 @@ class EmailOutbox(Base):
             "next_attempt_at",
             "id",
             postgresql_where=text("status = 'pending'"),
+        ),
+        Index(
+            "ix_email_outbox_retention",
+            "created_at",
+            postgresql_where=text("status IN ('sent', 'failed')"),
         ),
     )
 
