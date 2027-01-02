@@ -93,7 +93,6 @@ class _Job:
 
     delivery_id: uuid.UUID
     endpoint_id: uuid.UUID
-    attempt_number: int
     url: str
     body: bytes
     message_id: str
@@ -166,7 +165,6 @@ class DeliveryProcessor:
                 "relay.event_type": job.event_type,
                 "relay.endpoint_id": str(job.endpoint_id),
                 "relay.org_id": str(job.org_id),
-                "relay.attempt": job.attempt_number,
             },
         ) as span:
             started_at = self._clock()
@@ -176,7 +174,9 @@ class DeliveryProcessor:
             if not result.succeeded:
                 span.set_attribute("relay.error_kind", str(result.error_kind))
                 span.set_status(Status(StatusCode.ERROR, result.error_message))
-            await self._record(job, started_at, request_headers, result)
+            attempt_number = await self._record(job, started_at, request_headers, result)
+            if attempt_number is not None:
+                span.set_attribute("relay.attempt", attempt_number)
 
     # ------------------------------------------------------------------ prepare
     async def _prepare(self, delivery_id: uuid.UUID) -> _Job | None:
@@ -276,13 +276,9 @@ class DeliveryProcessor:
                 log.error("deliver.secret_undecryptable", endpoint_id=str(endpoint.id))
                 secrets = []
 
-            # Numbered over the delivery's whole life. `delivery.attempts` restarts
-            # when a delivery is replayed (it drives the retry schedule), while
-            # `delivery.total_attempts` grows monotonically across replays.
             return _Job(
                 delivery_id=delivery.id,
                 endpoint_id=endpoint.id,
-                attempt_number=delivery.total_attempts + 1,
                 url=endpoint.url,
                 body=(
                     event.raw_payload.encode("utf-8")
@@ -366,7 +362,7 @@ class DeliveryProcessor:
     # ------------------------------------------------------------------- record
     async def _record(
         self, job: _Job, started_at: datetime, request_headers: dict[str, str], result: SendResult
-    ) -> None:
+    ) -> int | None:
         async with self._sessions() as session:
             # Healthy no-op successes (closed breaker with 0 failures) avoid
             # locking the endpoint row, so concurrent deliveries don't serialize
@@ -385,7 +381,7 @@ class DeliveryProcessor:
                     )
                 ).first()
                 if state_row is None:
-                    return  # deleted while we were sending
+                    return None  # deleted while we were sending
                 lock_endpoint = (
                     state_row.breaker_state != BreakerState.CLOSED
                     or state_row.consecutive_failures > 0
@@ -397,20 +393,26 @@ class DeliveryProcessor:
                     select(Endpoint).where(Endpoint.id == job.endpoint_id).with_for_update()
                 )
                 if endpoint is None:
-                    return  # deleted while we were sending
+                    return None  # deleted while we were sending
 
             delivery = await session.scalar(
                 select(Delivery).where(Delivery.id == job.delivery_id).with_for_update()
             )
             if delivery is None:
-                return  # deleted while we were sending
+                return None  # deleted while we were sending
+
+            # Assign monotonic attempt_number only under Delivery FOR UPDATE so
+            # overlapping workers across a lease expiry never collide on
+            # (delivery_id, attempt_number).
+            attempt_number = delivery.total_attempts + 1
+            delivery.total_attempts = attempt_number
 
             now = self._clock()
             session.add(
                 Attempt(
                     org_id=job.org_id,
                     delivery_id=delivery.id,
-                    attempt_number=job.attempt_number,
+                    attempt_number=attempt_number,
                     started_at=started_at,
                     duration_ms=result.duration_ms,
                     status_code=result.status_code,
@@ -420,10 +422,9 @@ class DeliveryProcessor:
                     response_headers=result.response_headers,
                 )
             )
-            delivery.total_attempts = max(delivery.total_attempts + 1, job.attempt_number)
 
             # If our lease expired and the sweeper handed the delivery to another
-            # worker, the attempt is still logged, but its state is theirs now.
+            # worker, the attempt is still logged, but delivery/breaker state is theirs now.
             still_ours = (
                 delivery.status == DeliveryStatus.IN_FLIGHT
                 and delivery.locked_by == self._worker_id
@@ -432,7 +433,7 @@ class DeliveryProcessor:
                 self._apply_outcome(delivery, result, now)
 
             disabled_reason: str | None = None
-            if endpoint is not None:
+            if endpoint is not None and still_ours:
                 snapshot = BreakerSnapshot(
                     BreakerState(endpoint.breaker_state),
                     endpoint.consecutive_failures,
@@ -539,7 +540,7 @@ class DeliveryProcessor:
                     "event_type": job.event_type,
                     "endpoint_id": str(job.endpoint_id),
                     "status": delivery.status,
-                    "attempt": job.attempt_number,
+                    "attempt": attempt_number,
                     "status_code": result.status_code,
                     "error_kind": result.error_kind,
                     "duration_ms": result.duration_ms,
@@ -551,12 +552,13 @@ class DeliveryProcessor:
             "deliver.attempt",
             delivery_id=str(job.delivery_id),
             endpoint_id=str(job.endpoint_id),
-            attempt=job.attempt_number,
+            attempt=attempt_number,
             status_code=result.status_code,
             error_kind=result.error_kind,
             duration_ms=result.duration_ms,
             outcome=delivery.status,
         )
+        return attempt_number
 
     def _check_auto_disable_reason(
         self, endpoint: Endpoint, result: SendResult, now: datetime

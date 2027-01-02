@@ -322,3 +322,151 @@ async def test_sweep_expired_if_due_runs_once_per_interval_across_workers(
     await session.execute(text("UPDATE deliveries SET locked_until = now() - interval '5 seconds'"))
     await session.commit()
     assert await sweep_expired_if_due(pipeline.sessions, min_interval=timedelta(seconds=30)) == []
+
+
+async def test_stale_worker_after_lease_expiry_assigns_monotonic_attempt_number(
+    org: Org, receiver: FakeReceiver, pipeline: Pipeline, session: AsyncSession
+) -> None:
+    """Two workers overlapping across a lease expiry must produce [1, 2], never [1, 1]."""
+    receiver.reply_with(Reply(status=200, body=b"ok"), Reply(status=500, body=b"stale-fail"))
+    await org.endpoint(receiver.url().replace("127.0.0.1", "hook.example.test"))
+    await org.emit()
+
+    entered_send = asyncio.Event()
+    resume_send = asyncio.Event()
+
+    async def gated_resolver(host: str, port: int) -> list[str]:
+        entered_send.set()
+        await resume_send.wait()
+        return ["127.0.0.1"]
+
+    async def fast_resolver(host: str, port: int) -> list[str]:
+        return ["127.0.0.1"]
+
+    (delivery_id,) = await claim_due(
+        pipeline.sessions, worker_id="stale-worker", limit=10, lock_seconds=60
+    )
+    stale_task = asyncio.create_task(
+        pipeline.processor(
+            worker_id="stale-worker", resolver=gated_resolver, failure_threshold=1
+        ).process(delivery_id)
+    )
+    await asyncio.wait_for(entered_send.wait(), timeout=2.0)
+
+    # Expire stale-worker's lease and let worker-2 recover, send, and succeed.
+    await session.execute(text("UPDATE deliveries SET locked_until = now() - interval '1 second'"))
+    await session.commit()
+    assert (
+        await pipeline.tick(
+            pipeline.processor(worker_id="worker-2", resolver=fast_resolver, failure_threshold=1),
+            worker_id="worker-2",
+        )
+        == 1
+    )
+
+    # Now stale-worker finishes sending and records its attempt.
+    resume_send.set()
+    await asyncio.wait_for(stale_task, timeout=2.0)
+
+    session.expire_all()
+    delivery = await session.get_one(Delivery, delivery_id)
+    endpoint = await session.get_one(Endpoint, delivery.endpoint_id)
+    from relay.db.models import Attempt
+
+    rows = list(
+        await session.scalars(
+            select(Attempt)
+            .where(Attempt.delivery_id == delivery_id)
+            .order_by(Attempt.attempt_number, Attempt.started_at)
+        )
+    )
+    assert [row.attempt_number for row in rows] == [1, 2]
+    assert delivery.total_attempts == 2
+    assert delivery.status == "succeeded"
+    assert delivery.attempts == 1
+    assert delivery.locked_by is None
+    assert delivery.locked_until is None
+    assert endpoint.breaker_state == "closed"
+    assert endpoint.consecutive_failures == 0
+
+
+async def test_stale_worker_finishing_before_new_owner_does_not_steal_lease(
+    org: Org, receiver: FakeReceiver, pipeline: Pipeline, session: AsyncSession
+) -> None:
+    """If stale-worker records while worker-2 still holds the lease, attempts are [1, 2]
+    and the active lease stays intact."""
+    receiver.reply_with(Reply(status=500, body=b"stale-fail"), Reply(status=200, body=b"ok"))
+    await org.endpoint(receiver.url().replace("127.0.0.1", "hook.example.test"))
+    await org.emit()
+
+    w1_ready = asyncio.Event()
+    w1_resume = asyncio.Event()
+    w2_ready = asyncio.Event()
+    w2_resume = asyncio.Event()
+
+    async def w1_resolver(host: str, port: int) -> list[str]:
+        w1_ready.set()
+        await w1_resume.wait()
+        return ["127.0.0.1"]
+
+    async def w2_resolver(host: str, port: int) -> list[str]:
+        w2_ready.set()
+        await w2_resume.wait()
+        return ["127.0.0.1"]
+
+    (delivery_id,) = await claim_due(
+        pipeline.sessions, worker_id="stale-worker", limit=10, lock_seconds=60
+    )
+    t1 = asyncio.create_task(
+        pipeline.processor(
+            worker_id="stale-worker", resolver=w1_resolver, failure_threshold=1
+        ).process(delivery_id)
+    )
+    await asyncio.wait_for(w1_ready.wait(), timeout=2.0)
+
+    await session.execute(text("UPDATE deliveries SET locked_until = now() - interval '1 second'"))
+    await session.commit()
+    await sweep_expired_if_due(pipeline.sessions, min_interval=timedelta(seconds=0))
+    (claimed_2,) = await claim_due(
+        pipeline.sessions, worker_id="worker-2", limit=10, lock_seconds=60
+    )
+    assert claimed_2 == delivery_id
+
+    t2 = asyncio.create_task(
+        pipeline.processor(worker_id="worker-2", resolver=w2_resolver, failure_threshold=1).process(
+            delivery_id
+        )
+    )
+    await asyncio.wait_for(w2_ready.wait(), timeout=2.0)
+
+    # Stale worker records first while worker-2 is still in_flight.
+    w1_resume.set()
+    await asyncio.wait_for(t1, timeout=2.0)
+
+    session.expire_all()
+    mid = await session.get_one(Delivery, delivery_id)
+    assert mid.status == "in_flight"
+    assert mid.locked_by == "worker-2"
+    assert mid.total_attempts == 1
+    assert mid.attempts == 0
+
+    # Worker-2 now finishes and succeeds; attempt numbers are [1, 2].
+    w2_resume.set()
+    await asyncio.wait_for(t2, timeout=2.0)
+
+    session.expire_all()
+    final = await session.get_one(Delivery, delivery_id)
+    from relay.db.models import Attempt
+
+    rows = list(
+        await session.scalars(
+            select(Attempt)
+            .where(Attempt.delivery_id == delivery_id)
+            .order_by(Attempt.attempt_number)
+        )
+    )
+    assert [r.attempt_number for r in rows] == [1, 2]
+    assert final.total_attempts == 2
+    assert final.attempts == 1
+    assert final.status == "succeeded"
+    assert final.locked_by is None
