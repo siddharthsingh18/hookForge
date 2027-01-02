@@ -4,11 +4,11 @@
 
 ## What it means
 
-At least one endpoint's circuit breaker has been open for 15 minutes. After 5 failed deliveries in a row, Relay stops sending to that endpoint and tries one "probe" delivery every 60 seconds. The breaker closes by itself as soon as a probe succeeds.
+At least one endpoint's circuit breaker has been open for 15 minutes. After 5 failed deliveries in a row, hookForge stops sending to that endpoint and tries one "probe" delivery every 60 seconds. The breaker closes by itself as soon as a probe succeeds.
 
 **Customer impact:** that customer is not receiving webhooks. Nothing is lost: their deliveries are held, do not use up retry attempts while the breaker is open, and resume automatically.
 
-This is almost always the customer's server, not Relay. The reason to act is so the customer hears it from us before they notice missing data.
+This is almost always the customer's server, not hookForge. The reason to act is so the customer hears it from us before they notice missing data.
 
 ## Find which endpoints
 
@@ -69,4 +69,4 @@ If the customer does not respond and the endpoint has been failing for days, pau
 
 ## Auto-disabled endpoints (`RelayEndpointsAutoDisabledSpike`)
 
-Relay automatically disables endpoints on HTTP `410 Gone` (`http_410_gone`) or sustained prolonged delivery failures (`prolonged_failure`), incrementing `relay_endpoints_auto_disabled_total{reason=...}`. A spike across multiple endpoints points to shared egress blocking, DNS failures, or a bad upstream rollout. Inspect `endpoints.disabled_reason` and `disabled_at`, resolve any egress issue, and customers (or admins) can restore delivery via `POST /v1/endpoints/{id}/enable` or **Re-enable** in the dashboard.
+hookForge automatically disables endpoints on HTTP `410 Gone` (`http_410_gone`) or sustained prolonged delivery failures (`prolonged_failure`), incrementing `relay_endpoints_auto_disabled_total{reason=...}`. A spike across multiple endpoints points to shared egress blocking, DNS failures, or a bad upstream rollout. Inspect `endpoints.disabled_reason` and `disabled_at`, resolve any egress issue, and customers (or admins) can restore delivery via `POST /v1/endpoints/{id}/enable` or **Re-enable** in the dashboard.

@@ -12,7 +12,7 @@ The alert only counts deliveries that are *due* and belong to an *active* endpoi
 
 ## First 5 minutes
 
-1. Open the **Relay overview** dashboard in Grafana and look at three panels:
+1. Open the **hookForge overview** dashboard in Grafana and look at three panels:
 
    | Panel | What to look for |
    |---|---|

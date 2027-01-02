@@ -1,5 +1,7 @@
 # Decision records
 
+> **Note:** The project was renamed from **Relay** to **hookForge**. Historical ADRs retain their original references to Relay, the `relay/` Python package, and `RELAY_*` configuration variables.
+
 One file per significant decision, copied from [0000-template.md](0000-template.md).
 
 | # | Decision | Status |

@@ -2,7 +2,7 @@
 apiVersion: 1
 providers:
   - name: relay
-    folder: Relay
+    folder: hookForge
     type: file
     disableDeletion: true
     allowUiUpdates: false

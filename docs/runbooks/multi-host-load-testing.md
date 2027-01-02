@@ -24,7 +24,7 @@ Rate limits and plan quotas (`config.py` defaults):
 | Variable | Purpose |
 |---|---|
 | `API_URL` (or `BASE_URL`) | External API origin, e.g. `https://api.relay.example` |
-| `RECEIVER_URL` | External TLS webhook target on the receiver host (`https://rx.example/hook`). Omit to use Relay's built-in `/v1/receivers` |
+| `RECEIVER_URL` | External TLS webhook target on the receiver host (`https://rx.example/hook`). Omit to use hookForge's built-in `/v1/receivers` |
 | `RECEIVER_HEALTH_URL` | Optional pre-flight GET URL on the receiver host verified before injecting load |
 | `API_KEY` | Pre-provisioned Bearer key (`events:write`), bypassing `/v1/auth/register` |
 | `AUTH_EMAIL`, `AUTH_PASSWORD`, `ORG_ID`, `SESSION_TOKEN` | Log in to an existing org instead of registering a new one |

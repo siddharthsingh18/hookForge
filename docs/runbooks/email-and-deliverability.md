@@ -1,6 +1,6 @@
 # Runbook: Transactional Email (SMTP) & Deliverability (SPF, DKIM, DMARC)
 
-Relay dispatches account verification emails, password resets, organization invitations, and customer endpoint alerts asynchronously through `email_outbox` (`EmailOutboxWorker` running inside `relay.worker`).
+hookForge dispatches account verification emails, password resets, organization invitations, and customer endpoint alerts asynchronously through `email_outbox` (`EmailOutboxWorker` running inside `relay.worker`).
 
 > [!IMPORTANT]
 > Never commit real SMTP credentials, API tokens, or private DKIM keys into Git. Supply secrets exclusively through your deployment platform's encrypted environment or secrets manager.

@@ -1,6 +1,6 @@
 {
   "uid": "relay-overview",
-  "title": "Relay overview",
+  "title": "hookForge overview",
   "tags": [
     "relay"
   ],
@@ -142,7 +142,7 @@
     {
       "id": 3,
       "title": "Delivery success rate (5 min)",
-      "description": "Share of delivery attempts that got a 2xx answer. Failures here are usually the customers' servers, not Relay.",
+      "description": "Share of delivery attempts that got a 2xx answer. Failures here are usually the customers' servers, not hookForge.",
       "type": "stat",
       "datasource": {
         "type": "prometheus",

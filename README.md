@@ -1,4 +1,4 @@
-# <img src="docs/images/logo.svg" alt="" width="36" height="36" align="top"> Relay
+# <img src="docs/images/logo.svg" alt="" width="36" height="36" align="top"> hookForge
 
 Reliable, signed webhook delivery: a transactional outbox, retries with backoff, a dead-letter queue and replay.
 
@@ -9,7 +9,7 @@ Reliable, signed webhook delivery: a transactional outbox, retries with backoff,
 ![React 19](https://img.shields.io/badge/react-19-61DAFB.svg)
 ![TypeScript](https://img.shields.io/badge/typescript-strict-3178C6.svg)
 
-Your app sends Relay an event with one HTTP call. Relay stores it, signs it and delivers it to every endpoint your customers have registered. If an endpoint is down, Relay retries on a schedule, stops hammering it with a circuit breaker, and keeps what still fails in a dead-letter queue until you replay it.
+Your app sends hookForge an event with one HTTP call. hookForge stores it, signs it and delivers it to every endpoint your customers have registered. If an endpoint is down, hookForge retries on a schedule, stops hammering it with a circuit breaker, and keeps what still fails in a dead-letter queue until you replay it.
 
 **Live demo:** [relay-3y3s.onrender.com](https://relay-3y3s.onrender.com) (public demo account, details on the sign-in page)
 
@@ -21,7 +21,7 @@ https://github.com/user-attachments/assets/210d8f91-fea9-472b-aa06-d9f3f394cdb4
 
 ![The delivery map on the Overview](docs/images/delivery-map.gif)
 
-<sub>Every delivery travels as a packet from your app, through Relay, to each endpoint.</sub>
+<sub>Every delivery travels as a packet from your app, through hookForge, to each endpoint.</sub>
 
 ## Contents
 
@@ -156,7 +156,7 @@ docker compose up --build
 | API      | http://localhost:8000 (interactive docs at http://localhost:8000/docs) |
 | Postgres | `localhost:5433`, user/password/database `relay` |
 | Redis    | `localhost:6379` |
-| Grafana  | http://localhost:3000 (the "Relay overview" dashboard, no login locally) |
+| Grafana  | http://localhost:3000 (the "hookForge overview" dashboard, no login locally) |
 | Prometheus | http://localhost:9090 (alerts under Alerts) |
 | Jaeger   | http://localhost:16686 (traces) |
 
@@ -168,7 +168,7 @@ Postgres is published on host port 5433, not 5432, so it never clashes with a Po
 docker compose exec api python -m relay.seed
 ```
 
-This creates an organisation called "Relay Demo" with an owner account, an API key, two test receivers (one that accepts webhooks, one that fails) with an endpoint pointing at each, and five sample events. Log in at http://localhost:8080 as `demo@example.com` with the password in `RELAY_DEMO_PASSWORD` (`relay-demo-account` unless you change it). Running it again changes nothing; if something was deleted, it is put back. It never prints a secret.
+This creates an organisation called "hookForge Demo" with an owner account, an API key, two test receivers (one that accepts webhooks, one that fails) with an endpoint pointing at each, and five sample events. Log in at http://localhost:8080 as `demo@example.com` with the password in `RELAY_DEMO_PASSWORD` (`relay-demo-account` unless you change it). Running it again changes nothing; if something was deleted, it is put back. It never prints a secret.
 
 ### Housekeeping
 
@@ -256,7 +256,7 @@ function verify(secret, headers, body, tolerance = 300) {
 }
 ```
 
-Both are checked against Relay's own signer, including during a rotation and with a tampered body. Any [Standard Webhooks library](https://github.com/standard-webhooks/standard-webhooks) works too.
+Both are checked against hookForge's own signer, including during a rotation and with a tampered body. Any [Standard Webhooks library](https://github.com/standard-webhooks/standard-webhooks) works too.
 
 ## Development
 
@@ -292,7 +292,7 @@ uv run python -m relay.worker
 
 ### Dashboard
 
-A React dashboard for watching and fixing deliveries. The Overview draws every delivery as a packet on a live map from your app, through Relay, to each endpoint.
+A React dashboard for watching and fixing deliveries. The Overview draws every delivery as a packet on a live map from your app, through hookForge, to each endpoint.
 
 | Sign in | Overview |
 | --- | --- |
