@@ -221,7 +221,7 @@ function EndpointForm({
 
   return (
     <form onSubmit={submit} className="space-y-4" noValidate>
-      <Field label="URL" hint="Where Relay sends your events." error={urlError}>
+      <Field label="URL" hint="Where hookForge sends your events." error={urlError}>
         {(props) => (
           <Input
             {...props}
@@ -278,7 +278,7 @@ function EndpointForm({
         </div>
         {headers.length === 0 ? (
           <p className="text-xs text-fg-3">
-            Optional static headers sent with every delivery (reserved Relay and Webhook-* headers are blocked).
+            Optional static headers sent with every delivery (reserved X-Relay-* and Webhook-* headers are blocked).
           </p>
         ) : (
           <div className="space-y-2">
@@ -620,7 +620,7 @@ export function EndpointsPage() {
       )}
       {endpoints.data?.length === 0 && (
         <EmptyState title="No endpoints yet" action={addButton} icon={<EndpointsIcon />}>
-          Add the URL of a server that should receive your events. To try Relay without a server of
+          Add the URL of a server that should receive your events. To try hookForge without a server of
           your own, create a test receiver first and use its URL.
         </EmptyState>
       )}
@@ -669,7 +669,7 @@ export function EndpointsPage() {
           <>
             <SecretReveal label={secret.title} secret={secret.value} />
             <p className="mt-3 text-[13px] text-fg-2">
-              Your server uses it to check that each webhook really came from Relay.
+              Your server uses it to check that each webhook really came from hookForge.
             </p>
             <div className="mt-5 flex justify-end">
               <Button variant="primary" onClick={() => setSecret(null)}>

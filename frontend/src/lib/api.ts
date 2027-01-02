@@ -1,5 +1,5 @@
 /**
- * The one place that talks to the Relay API.
+ * The one place that talks to the hookForge API.
  *
  * - Sessions live in HttpOnly cookies, so there is no token handling here: the
  *   browser attaches the cookies by itself.

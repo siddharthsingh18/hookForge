@@ -1,12 +1,12 @@
 /**
- * The delivery map: your app -> Relay -> each endpoint, with a dead-letter tray,
+ * The delivery map: your app -> hookForge -> each endpoint, with a dead-letter tray,
  * drawn from the organisation's real endpoints. Every delivery attempt on the
  * live stream sends a packet along the paths:
  *
- * - it leaves your app in flight (blue) and reaches Relay;
- * - Relay sends it to the endpoint; on arrival it shows the outcome:
+ * - it leaves your app in flight (blue) and reaches hookForge;
+ * - hookForge sends it to the endpoint; on arrival it shows the outcome:
  *   accepted (green) lands and the endpoint pulses;
- *   failed with retries left (amber) comes back and circles Relay, waiting;
+ *   failed with retries left (amber) comes back and circles hookForge, waiting;
  *   failed for good (red) comes back and drops into the dead-letter tray.
  *
  * With no traffic yet the map can run a simulation, clearly labelled as one.
@@ -417,7 +417,7 @@ export function DeliveryMap({
     <svg
       viewBox={`0 0 ${layout.width} ${layout.height}`}
       role="img"
-      aria-label={`Delivery map: your app sends events to Relay, which delivers them to ${shown.length} endpoint${
+      aria-label={`Delivery map: your app sends events to hookForge, which delivers them to ${shown.length} endpoint${
         shown.length === 1 ? "" : "s"
       }. ${waiting} waiting, ${dead} in the dead-letter queue.${simulated ? " Showing simulated traffic." : ""}`}
       className="h-auto w-full select-none overflow-visible"
@@ -432,7 +432,7 @@ export function DeliveryMap({
       <g fill="none" strokeLinecap="round">
         <motion.path ref={feed} d={layout.feed} stroke="var(--color-line-strong)" strokeWidth={2} {...draw(0.1)} />
         {layout.routes.map((d, i) => {
-          // An open circuit breaker cuts the line: Relay has stopped sending there.
+          // An open circuit breaker cuts the line: hookForge has stopped sending there.
           const cut = shown[i]?.state === "open";
           return (
             <motion.path
@@ -475,12 +475,12 @@ export function DeliveryMap({
         </text>
       </motion.g>
 
-      {/* Relay, the hub */}
+      {/* hookForge, the hub */}
       <motion.g {...nodeIn(0.15)} style={{ transformOrigin: `${hub.x}px ${hub.y}px` }}>
         <rect x={hub.x - 64} y={hub.y - 38} width={128} height={76} rx={14} fill="var(--color-accent)" filter="url(#map-glow)" opacity={0.35} />
         <rect x={hub.x - 64} y={hub.y - 38} width={128} height={76} rx={14} fill="var(--color-accent)" />
-        <text x={hub.x} y={hub.y - 2} textAnchor="middle" fontSize={23} fontWeight={700} fill="var(--color-on-accent)" style={{ fontFamily: "var(--font-display)" }}>
-          Relay
+        <text x={hub.x} y={hub.y - 2} textAnchor="middle" fontSize={19} fontWeight={700} fill="var(--color-on-accent)" style={{ fontFamily: "var(--font-display)" }}>
+          hookForge
         </text>
         <text x={hub.x} y={hub.y + 21} textAnchor="middle" fontSize={13} fill="var(--color-on-accent)" opacity={0.8}>
           {waiting} waiting

@@ -37,13 +37,13 @@ export function AuthShell({
         <div className="flex items-center justify-between gap-4">
           <Link to="/login" className="flex w-fit items-center gap-2.5 rounded-md">
             <Logo className="h-7 w-7" />
-            <span className="font-display text-xl font-semibold tracking-[-0.03em]">Relay</span>
+            <span className="font-display text-xl font-semibold tracking-[-0.03em]">hookForge</span>
           </Link>
           <ThemeButton />
         </div>
 
         {/* Wide screens: the story on the left, the form on the right. On a phone
-            the form comes first, then what Relay is. */}
+            the form comes first, then what hookForge is. */}
         <div className="grid flex-1 grid-cols-[minmax(0,1fr)] items-center gap-10 py-8 min-[1100px]:grid-cols-[minmax(0,1.15fr)_400px] min-[1100px]:gap-16">
           <div className="relative isolate order-2 min-w-0 before:pointer-events-none before:absolute before:-inset-x-8 before:-inset-y-6 before:-z-10 before:rounded-[48px] before:bg-canvas before:blur-2xl before:content-[''] min-[1100px]:order-1">
             <ProductStory />
@@ -208,7 +208,7 @@ export function LoginPage() {
       title="Log in"
       footer={
         <>
-          New to Relay?{" "}
+          New to hookForge?{" "}
           <Link to={withInvite("/register", invite)} className={LINK}>
             Create an account
           </Link>

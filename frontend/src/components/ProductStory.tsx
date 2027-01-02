@@ -1,5 +1,5 @@
 /**
- * What Relay is, told beside the sign-in form: a headline, one plain sentence,
+ * What hookForge is, told beside the sign-in form: a headline, one plain sentence,
  * four proof points that are real features, each with a small glyph drawn in
  * the same packet-and-route language as the rest of the app, and a ticker of
  * sample deliveries (clearly marked as samples).
@@ -150,7 +150,7 @@ export function ProductStory() {
         <span className="block text-accent">Signed, retried, never lost.</span>
       </h2>
       <p className="mt-4 max-w-lg text-[15px] leading-relaxed text-fg-2">
-        Relay takes events from your app and delivers them to your customers&apos; endpoints, with
+        hookForge takes events from your app and delivers them to your customers&apos; endpoints, with
         retries, a dead-letter queue and replay.
       </p>
       <ul className="mt-7 grid gap-x-6 gap-y-5 sm:grid-cols-2">

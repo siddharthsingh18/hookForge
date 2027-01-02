@@ -267,7 +267,7 @@ export function DeliveriesPage() {
     <>
       <PageHeader
         title="Deliveries"
-        description="Every webhook Relay has tried to deliver. Open one to see each attempt and what came back."
+        description="Every webhook hookForge has tried to deliver. Open one to see each attempt and what came back."
         action={active ? <Button onClick={clear}>Clear filters</Button> : undefined}
       />
       <FilterBar filters={filters} setFilter={setFilter} showStatus />

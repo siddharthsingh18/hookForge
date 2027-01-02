@@ -41,6 +41,8 @@ describe("MFA login, password reset, and email verification flows", () => {
     renderApp("/login");
 
     await user.type(await screen.findByLabelText("Email"), "dev@example.com");
+    expect(screen.getByText("hookForge")).toBeInTheDocument();
+    expect(screen.getByText(/New to hookForge\?/)).toBeInTheDocument();
     await user.type(screen.getByLabelText("Password"), "correct-password-123");
     await user.click(screen.getByRole("button", { name: "Log in" }));
 
@@ -69,6 +71,7 @@ describe("MFA login, password reset, and email verification flows", () => {
 
     renderApp("/forgot-password");
     await user.type(await screen.findByLabelText("Email"), "dev@example.com");
+    expect(screen.getByText("hookForge")).toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: "Send reset link" }));
     expect(await screen.findByText(/password reset link has been sent/i)).toBeInTheDocument();
 
@@ -142,7 +145,7 @@ describe("AccountPage security controls", () => {
     fakeApi({
       "POST /v1/auth/verify-email/resend": { status: 202, body: { status: "sent" } },
       "POST /v1/auth/mfa/setup": {
-        body: { secret: "JBSWY3DPEHPK3PXP", otpauth_uri: "otpauth://totp/Relay:dev@example.com?secret=JBSWY3DPEHPK3PXP" },
+        body: { secret: "JBSWY3DPEHPK3PXP", otpauth_uri: "otpauth://totp/hookForge:dev@example.com?secret=JBSWY3DPEHPK3PXP" },
       },
       "POST /v1/auth/mfa/enable": {
         body: {

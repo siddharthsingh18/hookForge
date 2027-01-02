@@ -1,5 +1,5 @@
 /**
- * A small set of 16px line icons, drawn for Relay on one grid with one stroke
+ * A small set of 16px line icons, drawn for hookForge on one grid with one stroke
  * width so they sit together evenly. Decorative: always aria-hidden, the text
  * next to them carries the meaning.
  */
@@ -179,7 +179,7 @@ export const SystemIcon = (p: P) => (
 );
 
 /**
- * Relay's mark, "Retry loop": a delivery arrow that loops back once (the retry)
+ * hookForge's mark, "Retry loop": a delivery arrow that loops back once (the retry)
  * and carries on to its destination. The line takes the text colour, so it
  * works on both themes; the start point and arrowhead are signal orange.
  */

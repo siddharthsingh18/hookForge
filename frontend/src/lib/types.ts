@@ -1,4 +1,4 @@
-/** Shapes returned by the Relay API. They mirror the backend's response models. */
+/** Shapes returned by the hookForge API. They mirror the backend's response models. */
 
 export type Role = "owner" | "developer" | "viewer";
 export type ApiKeyScope = "events:write" | "events:read" | "endpoints:read" | "endpoints:write";

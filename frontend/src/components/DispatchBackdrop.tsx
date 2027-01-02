@@ -1,6 +1,6 @@
 /**
  * Behind the sign-in form: a slow, faint dispatch of packets along delivery
- * routes, so the first screen already shows what Relay does. Real SVG geometry,
+ * routes, so the first screen already shows what hookForge does. Real SVG geometry,
  * no images. Left out entirely under reduced motion.
  */
 import { prefersReducedMotion } from "../lib/motion";

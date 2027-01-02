@@ -28,7 +28,7 @@ test("a failing delivery is dead-lettered, then replayed successfully", async ({
     await expect(page.getByText("Flaky customer")).toBeVisible();
 
     await page.getByLabel("Behaviour").selectOption({ label: "Fail (500)" });
-    await expect(page.getByText("Rejects every webhook, so Relay retries.")).toBeVisible();
+    await expect(page.getByText("Rejects every webhook, so hookForge retries.")).toBeVisible();
 
     const url = (await page.locator("code").first().textContent()) ?? "";
     expect(url).toContain("/receiver/");

@@ -46,7 +46,7 @@ export function holdReason(delivery: DeliveryDetail): string | null {
   }
   if (delivery.endpoint_breaker_state !== "closed") {
     return (
-      "This endpoint has been failing, so Relay has stopped sending to it for now. " +
+      "This endpoint has been failing, so hookForge has stopped sending to it for now. " +
       "It tries one delivery about every minute, and resumes all of them as soon as one succeeds. " +
       "Waiting like this does not use up retry attempts."
     );

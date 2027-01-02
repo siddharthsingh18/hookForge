@@ -30,14 +30,14 @@ const ENDPOINTS = ["endpoints"] as const;
 
 export const MODES: { value: ReceiverMode; label: string; explain: string }[] = [
   { value: "ok", label: "Succeed (200)", explain: "Accepts every webhook." },
-  { value: "error", label: "Fail (500)", explain: "Rejects every webhook, so Relay retries." },
+  { value: "error", label: "Fail (500)", explain: "Rejects every webhook, so hookForge retries." },
   {
     value: "rate_limit",
     label: "Rate limit (429)",
-    explain: "Answers 429 with Retry-After, which Relay honours.",
+    explain: "Answers 429 with Retry-After, which hookForge honours.",
   },
   { value: "slow", label: "Respond slowly", explain: "Waits 2 seconds, then accepts." },
-  { value: "timeout", label: "Never respond", explain: "Holds the connection until Relay gives up." },
+  { value: "timeout", label: "Never respond", explain: "Holds the connection until hookForge gives up." },
 ];
 
 /** What each behaviour means for deliveries: accepted, failing, or held up. */
@@ -270,7 +270,7 @@ export function ReceiversPage() {
     <>
       <PageHeader
         title="Test receivers"
-        description="Fake customer servers, hosted by Relay. Make one fail, slow down or recover, and watch how deliveries respond."
+        description="Fake customer servers, hosted by hookForge. Make one fail, slow down or recover, and watch how deliveries respond."
         action={addButton}
       />
 
@@ -280,7 +280,7 @@ export function ReceiversPage() {
       )}
       {receivers.data?.length === 0 && (
         <EmptyState title="No test receivers yet" action={addButton} icon={<ReceiverIcon />}>
-          A test receiver gives you a URL that accepts webhooks, so you can try Relay without
+          A test receiver gives you a URL that accepts webhooks, so you can try hookForge without
           running a server of your own.
         </EmptyState>
       )}

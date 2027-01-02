@@ -91,10 +91,10 @@ export function Layout() {
       >
         {/* The top bar: wordmark, organisation, account. */}
         <div className="mx-auto flex h-14 max-w-6xl items-center gap-3 px-4 md:px-8">
-          <Link to="/overview" className="flex shrink-0 items-center gap-2 rounded-md" aria-label="Relay home">
+          <Link to="/overview" className="flex shrink-0 items-center gap-2 rounded-md" aria-label="hookForge home">
             <Logo />
             <span className="hidden text-lg font-semibold tracking-[-0.03em] sm:inline" style={{ fontFamily: "var(--font-display)" }}>
-              Relay
+              hookForge
             </span>
           </Link>
           <span aria-hidden="true" className="hidden text-xl font-light text-line-strong sm:inline">

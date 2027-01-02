@@ -1,5 +1,5 @@
 /**
- * Motion helpers. Every animation in Relay is short (150–420 ms) and is skipped
+ * Motion helpers. Every animation in hookForge is short (150–420 ms) and is skipped
  * entirely for people who ask their system for reduced motion; then values
  * simply appear in their final state.
  */
