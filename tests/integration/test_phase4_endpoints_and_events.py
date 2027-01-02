@@ -146,7 +146,7 @@ async def test_auto_disable_on_prolonged_failure(
             key = await create_api_key(client)
             endpoint = await create_endpoint(client, url=receiver.url())
             ep_id = uuid.UUID(endpoint["id"])
-            t0 = datetime(2027, 1, 1, 10, 0, tzinfo=UTC)
+            t0 = datetime.now(UTC) - timedelta(hours=25)
             now_box = [t0]
             sessions = async_sessionmaker(engine, expire_on_commit=False)
             processor = DeliveryProcessor(
