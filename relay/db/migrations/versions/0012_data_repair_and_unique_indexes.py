@@ -14,8 +14,8 @@ from relay.db.migration_helpers import (
     attach_unique_using_index,
     autocommit_lock_timeout,
     create_index_concurrently,
+    drop_constraint_if_exists,
     run_batched,
-    set_local_lock_timeout,
 )
 
 revision: str = "0012"
@@ -154,8 +154,7 @@ def upgrade() -> None:
 
 def downgrade() -> None:
     conn = op.get_bind()
-    set_local_lock_timeout(conn)
-    op.drop_constraint("uq_deliveries_org_id_id", "deliveries", type_="unique")
-    op.drop_constraint("uq_endpoints_org_id_id", "endpoints", type_="unique")
-    op.drop_constraint("uq_events_org_id_id", "events", type_="unique")
-    op.drop_constraint("uq_attempts_delivery_id_attempt_number", "attempts", type_="unique")
+    drop_constraint_if_exists(conn, "deliveries", "uq_deliveries_org_id_id")
+    drop_constraint_if_exists(conn, "endpoints", "uq_endpoints_org_id_id")
+    drop_constraint_if_exists(conn, "events", "uq_events_org_id_id")
+    drop_constraint_if_exists(conn, "attempts", "uq_attempts_delivery_id_attempt_number")
