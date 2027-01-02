@@ -291,6 +291,7 @@ class Endpoint(Base):
             "rate_limit_per_sec IS NULL OR rate_limit_per_sec > 0", name="rate_limit_positive"
         ),
         CheckConstraint("consecutive_failures >= 0", name="consecutive_failures_non_negative"),
+        UniqueConstraint("org_id", "id", name="uq_endpoints_org_id_id"),
         Index(
             "ix_endpoints_org_id_active",
             "org_id",
@@ -341,6 +342,7 @@ class Event(Base):
         # under concurrency: two simultaneous requests with the same key cannot
         # both insert. NULL keys never conflict with each other.
         UniqueConstraint("org_id", "idempotency_key", name="uq_events_org_id_idempotency_key"),
+        UniqueConstraint("org_id", "id", name="uq_events_org_id_id"),
         Index("ix_events_org_id_created_at", "org_id", text("created_at DESC")),
         Index(
             "ix_events_org_id_type_created_at",
@@ -380,6 +382,7 @@ class Delivery(Base):
         CheckConstraint("total_attempts >= 0", name="total_attempts_non_negative"),
         # An event is delivered to an endpoint once; replay re-queues the same row.
         UniqueConstraint("event_id", "endpoint_id", name="uq_deliveries_event_id_endpoint_id"),
+        UniqueConstraint("org_id", "id", name="uq_deliveries_org_id_id"),
         # The claim query's index. Partial, so it only contains deliveries that are
         # waiting; it stays small no matter how many finished deliveries pile up.
         Index(
@@ -438,6 +441,11 @@ class Attempt(Base):
         ),
         CheckConstraint("attempt_number >= 1", name="attempt_number_positive"),
         CheckConstraint("duration_ms >= 0", name="duration_non_negative"),
+        UniqueConstraint(
+            "delivery_id",
+            "attempt_number",
+            name="uq_attempts_delivery_id_attempt_number",
+        ),
         Index("ix_attempts_delivery_id_started_at", "delivery_id", "started_at"),
         Index("ix_attempts_org_id_started_at", "org_id", text("started_at DESC")),
     )

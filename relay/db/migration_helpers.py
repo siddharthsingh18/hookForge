@@ -92,3 +92,47 @@ def drop_index_concurrently(
         postgresql_concurrently=True,
         postgresql_where=postgresql_where,
     )
+
+
+def run_batched(conn: Connection, statement: sa.TextClause, *, batch_size: int = 5000) -> int:
+    """Execute a batched SQL statement repeatedly inside autocommit until 0 rows match."""
+    total = 0
+    while True:
+        result = conn.execute(statement, {"batch_size": batch_size})
+        if result.rowcount == 0:
+            break
+        total += result.rowcount
+    return total
+
+
+def attach_unique_using_index(
+    conn: Connection, table_name: str, constraint_name: str, index_name: str
+) -> None:
+    """Attach a UNIQUE constraint to a prebuilt unique index."""
+    if not _is_offline_sql():
+        exists = conn.execute(
+            sa.text(
+                "SELECT 1 FROM pg_constraint c "
+                "JOIN pg_namespace n ON n.oid = c.connamespace "
+                "WHERE n.nspname = current_schema() AND c.conname = :name"
+            ),
+            {"name": constraint_name},
+        ).first()
+        if exists is not None:
+            return
+    set_local_lock_timeout(conn)
+    op.execute(
+        f'ALTER TABLE "{table_name}" ADD CONSTRAINT "{constraint_name}" '
+        f'UNIQUE USING INDEX "{index_name}"'
+    )
+
+
+def add_and_validate_constraint(
+    conn: Connection, table_name: str, constraint_name: str, definition: str
+) -> None:
+    """Add a CHECK or FOREIGN KEY as NOT VALID under lock_timeout, then VALIDATE."""
+    set_local_lock_timeout(conn)
+    op.execute(
+        f'ALTER TABLE "{table_name}" ADD CONSTRAINT "{constraint_name}" {definition} NOT VALID'
+    )
+    op.execute(f'ALTER TABLE "{table_name}" VALIDATE CONSTRAINT "{constraint_name}"')
