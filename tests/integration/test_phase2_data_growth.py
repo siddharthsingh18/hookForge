@@ -254,7 +254,12 @@ async def test_bulk_replay_chunks_commits_and_staggers_next_attempt_at(
         json={"type": "order.paid", "payload": {"i": 99}},
         headers={"Authorization": f"Bearer {key_b}"},
     )
-    await session.execute(text("UPDATE deliveries SET status = 'dead', attempts = 7"))
+    await session.execute(
+        text(
+            "UPDATE deliveries SET status = 'dead', attempts = 7, "
+            "total_attempts = GREATEST(total_attempts, 7)"
+        )
+    )
     await session.commit()
 
     now = datetime.now(UTC)

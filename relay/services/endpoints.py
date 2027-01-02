@@ -14,7 +14,7 @@ from relay.core.crypto import SecretBox
 from relay.core.errors import AppError
 from relay.db.models import Delivery, Endpoint, EndpointSecret
 from relay.domain import signing
-from relay.domain.enums import BreakerState, DeliveryStatus, EndpointStatus
+from relay.domain.enums import BreakerState, DeliveryStatus, DisabledReason, EndpointStatus
 from relay.domain.headers import InvalidCustomHeaderError, validate_custom_headers
 from relay.domain.ssrf import AddressPolicy, SsrfError, parse_target
 from relay.services import audit
@@ -215,7 +215,7 @@ async def delete_endpoint(
     endpoint.deleted_at = deleted_at
     endpoint.status = EndpointStatus.DISABLED
     endpoint.disabled_at = deleted_at
-    endpoint.disabled_reason = "deleted"
+    endpoint.disabled_reason = DisabledReason.DELETED
     await session.execute(delete(EndpointSecret).where(EndpointSecret.endpoint_id == endpoint.id))
     await session.execute(
         update(Delivery)

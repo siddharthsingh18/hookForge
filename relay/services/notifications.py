@@ -69,7 +69,7 @@ async def enqueue_email(
         "org_id": org_id,
         "kind": kind,
         "dedup_key": dedup_key[:255],
-        "to_email": to_email,
+        "to_email": to_email.strip().lower(),
         "subject": subject[:300],
         "text_body": text_body,
         "scrub_after_send": scrub_after_send,

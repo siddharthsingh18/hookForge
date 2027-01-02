@@ -34,7 +34,13 @@ from relay.core.telemetry import context_from, get_tracer
 from relay.db.models import Attempt, Delivery, Endpoint, Event
 from relay.domain.backoff import BackoffPolicy, parse_retry_after
 from relay.domain.circuit_breaker import BreakerSnapshot, CircuitBreaker, PermissionKind
-from relay.domain.enums import BreakerState, DeliveryStatus, EndpointStatus, ErrorKind
+from relay.domain.enums import (
+    BreakerState,
+    DeliveryStatus,
+    DisabledReason,
+    EndpointStatus,
+    ErrorKind,
+)
 from relay.domain.rate_limit import RateLimiter
 from relay.domain.signing import Signer
 from relay.domain.ssrf import (
@@ -562,19 +568,19 @@ class DeliveryProcessor:
 
     def _check_auto_disable_reason(
         self, endpoint: Endpoint, result: SendResult, now: datetime
-    ) -> str | None:
+    ) -> DisabledReason | None:
         if result.status_code == 410:
-            return "http_410_gone"
+            return DisabledReason.HTTP_410_GONE
         failures = endpoint.consecutive_failures
         if self._auto_disable_max_failures > 0 and failures >= self._auto_disable_max_failures:
-            return "prolonged_failure"
+            return DisabledReason.PROLONGED_FAILURE
         if (
             self._auto_disable_hours > 0
             and endpoint.first_failed_at is not None
             and failures >= self._breaker.config.failure_threshold
             and (now - endpoint.first_failed_at) >= timedelta(hours=self._auto_disable_hours)
         ):
-            return "prolonged_failure"
+            return DisabledReason.PROLONGED_FAILURE
         return None
 
     def _apply_outcome(self, delivery: Delivery, result: SendResult, now: datetime) -> None:

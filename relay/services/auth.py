@@ -455,7 +455,7 @@ async def issue_email_verification(
     session.add(
         EmailVerificationToken(
             user_id=user.id,
-            email=user.email,
+            email=normalize_email(user.email),
             token_hash=security.hash_token(token),
             expires_at=now + ttl,
         )

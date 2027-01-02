@@ -30,10 +30,16 @@ async def emit(client: AsyncClient, key: str, event_type: str = "order.paid") ->
 async def set_status(
     session: AsyncSession, status: str, where: str = "true", **params: Any
 ) -> None:
+    lock_clause = (
+        ", locked_by = 'test-worker', locked_until = now() + interval '60 seconds'"
+        if status == "in_flight"
+        else ", locked_by = NULL, locked_until = NULL"
+    )
     await session.execute(
         text(
             "UPDATE deliveries SET status = :status, attempts = 7, "  # noqa: S608 - test-only SQL
-            f"last_error = 'http_status: boom' WHERE {where}"
+            f"total_attempts = GREATEST(total_attempts, 7), "
+            f"last_error = 'http_status: boom'{lock_clause} WHERE {where}"
         ),
         {"status": status, **params},
     )

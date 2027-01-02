@@ -26,6 +26,12 @@ class EndpointStatus(StrEnum):
     DISABLED = "disabled"  # disabled by the system
 
 
+class DisabledReason(StrEnum):
+    HTTP_410_GONE = "http_410_gone"
+    PROLONGED_FAILURE = "prolonged_failure"
+    DELETED = "deleted"
+
+
 class BreakerState(StrEnum):
     CLOSED = "closed"  # healthy: deliveries flow
     OPEN = "open"  # failing: deliveries wait
