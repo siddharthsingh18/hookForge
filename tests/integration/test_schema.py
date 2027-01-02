@@ -6,6 +6,7 @@ defence, so each one gets a test.
 
 import asyncio
 import uuid
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
@@ -19,6 +20,8 @@ from relay.db.models import (
     AuditLog,
     Base,
     Delivery,
+    EmailOutbox,
+    EmailVerificationToken,
     Endpoint,
     EndpointSecret,
     Event,
@@ -411,3 +414,163 @@ async def test_part_b_index_inventory_and_invalid_cleanup(
             assert exists is None
         finally:
             await conn.execute(text("DROP INDEX CONCURRENTLY IF EXISTS ix_test_invalid_probe"))
+
+
+# ----------------------------------------------------------- Part C invariants
+async def test_duplicate_attempt_number_per_delivery_is_rejected(session: AsyncSession) -> None:
+    org = await make_org(session)
+    delivery = await make_delivery(
+        session, org, await make_event(session, org), await make_endpoint(session, org)
+    )
+    session.add(Attempt(org_id=org.id, delivery_id=delivery.id, attempt_number=1, duration_ms=10))
+    await session.flush()
+
+    session.add(Attempt(org_id=org.id, delivery_id=delivery.id, attempt_number=1, duration_ms=12))
+    with pytest.raises(IntegrityError) as error:
+        await session.flush()
+
+    assert "uq_attempts_delivery_id_attempt_number" in violated(error)
+
+
+async def test_cross_tenant_delivery_and_attempt_references_are_rejected(
+    session: AsyncSession,
+) -> None:
+    org_a = await make_org(session, "Org A")
+    org_b = await make_org(session, "Org B")
+    ev_a = await make_event(session, org_a)
+    ep_a = await make_endpoint(session, org_a)
+    ep_b = await make_endpoint(session, org_b)
+    ev_b = await make_event(session, org_b)
+
+    with pytest.raises(IntegrityError) as err1:
+        await make_delivery(session, org_a, ev_b, ep_a)
+    assert "fk_deliveries_org_id_event_id_events" in violated(err1)
+    await session.rollback()
+
+    org_a = await make_org(session, "Org A2")
+    org_b = await make_org(session, "Org B2")
+    ev_a = await make_event(session, org_a)
+    ep_b = await make_endpoint(session, org_b)
+    with pytest.raises(IntegrityError) as err2:
+        await make_delivery(session, org_a, ev_a, ep_b)
+    assert "fk_deliveries_org_id_endpoint_id_endpoints" in violated(err2)
+    await session.rollback()
+
+    org_a = await make_org(session, "Org A3")
+    org_b = await make_org(session, "Org B3")
+    deliv_a = await make_delivery(
+        session, org_a, await make_event(session, org_a), await make_endpoint(session, org_a)
+    )
+    session.add(Attempt(org_id=org_b.id, delivery_id=deliv_a.id, attempt_number=1, duration_ms=5))
+    with pytest.raises(IntegrityError) as err3:
+        await session.flush()
+    assert "fk_attempts_org_id_delivery_id_deliveries" in violated(err3)
+
+
+@pytest.mark.parametrize(
+    "bad_scopes",
+    [["events:write", "bogus:scope"], ["events:write", None]],
+)
+async def test_invalid_or_null_api_key_scopes_are_rejected(
+    session: AsyncSession, bad_scopes: list[Any]
+) -> None:
+    org = await make_org(session)
+    session.add(
+        ApiKey(
+            org_id=org.id,
+            name="bad",
+            prefix="rly_test_bad",
+            key_hash="b" * 64,
+            scopes=bad_scopes,
+        )
+    )
+    with pytest.raises(IntegrityError) as error:
+        await session.flush()
+
+    assert "ck_api_keys_scopes_valid" in violated(error)
+
+
+async def test_endpoint_custom_headers_must_be_json_object_and_disabled_reason_valid(
+    session: AsyncSession,
+) -> None:
+    org = await make_org(session)
+    with pytest.raises(IntegrityError) as err_headers:
+        await make_endpoint(session, org, custom_headers=["not-an-object"])
+    assert "ck_endpoints_custom_headers_object" in violated(err_headers)
+    await session.rollback()
+
+    org = await make_org(session, "Acme 2")
+    with pytest.raises(IntegrityError) as err_reason:
+        await make_endpoint(session, org, disabled_reason="unknown_reason")
+    assert "ck_endpoints_disabled_reason_valid" in violated(err_reason)
+
+
+async def test_delivery_attempt_totals_and_in_flight_locks_are_enforced(
+    session: AsyncSession,
+) -> None:
+    org = await make_org(session)
+    ev = await make_event(session, org)
+    ep1 = await make_endpoint(session, org)
+    ep2 = await make_endpoint(session, org)
+    ep3 = await make_endpoint(session, org)
+
+    with pytest.raises(IntegrityError) as err_tot:
+        await make_delivery(session, org, ev, ep1, attempts=2, total_attempts=1)
+    assert "ck_deliveries_total_attempts_ge_attempts" in violated(err_tot)
+    await session.rollback()
+
+    org = await make_org(session, "Org Lock")
+    ev = await make_event(session, org)
+    ep2 = await make_endpoint(session, org)
+    with pytest.raises(IntegrityError) as err_lock1:
+        await make_delivery(session, org, ev, ep2, status="in_flight", locked_by=None)
+    assert "ck_deliveries_in_flight_lock_consistent" in violated(err_lock1)
+    await session.rollback()
+
+    org = await make_org(session, "Org Lock 2")
+    ev = await make_event(session, org)
+    ep3 = await make_endpoint(session, org)
+    with pytest.raises(IntegrityError) as err_lock2:
+        await make_delivery(
+            session,
+            org,
+            ev,
+            ep3,
+            status="pending",
+            locked_by="w1",
+            locked_until=datetime.now(UTC) + timedelta(seconds=30),
+        )
+    assert "ck_deliveries_in_flight_lock_consistent" in violated(err_lock2)
+
+
+async def test_verification_and_outbox_emails_must_be_lowercase(session: AsyncSession) -> None:
+    org = await make_org(session)
+    user = await make_user(session, "lower@example.com")
+
+    session.add(
+        EmailVerificationToken(
+            user_id=user.id,
+            email="Upper@Example.com",
+            token_hash="v" * 64,
+            expires_at=datetime.now(UTC) + timedelta(hours=1),
+        )
+    )
+    with pytest.raises(IntegrityError) as err_v:
+        await session.flush()
+    assert "ck_email_verification_tokens_email_lowercase" in violated(err_v)
+    await session.rollback()
+
+    org = await make_org(session, "Outbox Org")
+    session.add(
+        EmailOutbox(
+            org_id=org.id,
+            kind="k",
+            dedup_key="d-upper",
+            to_email="Owner@Example.com",
+            subject="s",
+            text_body="b",
+        )
+    )
+    with pytest.raises(IntegrityError) as err_o:
+        await session.flush()
+    assert "ck_email_outbox_to_email_lowercase" in violated(err_o)

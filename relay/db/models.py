@@ -21,6 +21,7 @@ from sqlalchemy import (
     Date,
     DateTime,
     ForeignKey,
+    ForeignKeyConstraint,
     Index,
     MetaData,
     String,
@@ -33,8 +34,10 @@ from sqlalchemy.dialects.postgresql import ARRAY, JSONB
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 from relay.domain.enums import (
+    ApiKeyScope,
     BreakerState,
     DeliveryStatus,
+    DisabledReason,
     EmailOutboxStatus,
     EndpointStatus,
     ErrorKind,
@@ -172,6 +175,11 @@ class ApiKey(Base):
     __table_args__ = (
         CheckConstraint("cardinality(scopes) >= 1", name="scopes_non_empty"),
         CheckConstraint(
+            "array_position(scopes, NULL) IS NULL AND scopes <@ "
+            f"ARRAY[{', '.join(f'{m.value!r}' for m in ApiKeyScope)}]::varchar(50)[]",
+            name="scopes_valid",
+        ),
+        CheckConstraint(
             "rate_limit_per_sec IS NULL OR rate_limit_per_sec > 0",
             name="rate_limit_positive",
         ),
@@ -224,7 +232,10 @@ class EmailVerificationToken(Base):
     used_at: Mapped[datetime | None]
     created_at: Mapped[CreatedAt]
 
-    __table_args__ = (Index("ix_email_verification_tokens_expires_at", "expires_at"),)
+    __table_args__ = (
+        CheckConstraint("email = lower(email)", name="email_lowercase"),
+        Index("ix_email_verification_tokens_expires_at", "expires_at"),
+    )
 
 
 class PasswordResetToken(Base):
@@ -286,6 +297,11 @@ class Endpoint(Base):
     __table_args__ = (
         CheckConstraint(_one_of("status", EndpointStatus), name="status_valid"),
         CheckConstraint(_one_of("breaker_state", BreakerState), name="breaker_state_valid"),
+        CheckConstraint("jsonb_typeof(custom_headers) = 'object'", name="custom_headers_object"),
+        CheckConstraint(
+            f"disabled_reason IS NULL OR {_one_of('disabled_reason', DisabledReason)}",
+            name="disabled_reason_valid",
+        ),
         CheckConstraint("char_length(url) <= 2048", name="url_length"),
         CheckConstraint(
             "rate_limit_per_sec IS NULL OR rate_limit_per_sec > 0", name="rate_limit_positive"
@@ -362,8 +378,8 @@ class Delivery(Base):
 
     id: Mapped[UuidPk]
     org_id: Mapped[uuid.UUID] = mapped_column(_fk("organizations.id"))
-    event_id: Mapped[uuid.UUID] = mapped_column(_fk("events.id"))
-    endpoint_id: Mapped[uuid.UUID] = mapped_column(_fk("endpoints.id"))
+    event_id: Mapped[uuid.UUID]
+    endpoint_id: Mapped[uuid.UUID]
     status: Mapped[str] = mapped_column(String(20), server_default=DeliveryStatus.PENDING)
     attempts: Mapped[int] = mapped_column(server_default="0")
     total_attempts: Mapped[int] = mapped_column(server_default="0")
@@ -380,6 +396,24 @@ class Delivery(Base):
         CheckConstraint(_one_of("status", DeliveryStatus), name="status_valid"),
         CheckConstraint("attempts >= 0", name="attempts_non_negative"),
         CheckConstraint("total_attempts >= 0", name="total_attempts_non_negative"),
+        CheckConstraint("total_attempts >= attempts", name="total_attempts_ge_attempts"),
+        CheckConstraint(
+            "(status = 'in_flight' AND locked_by IS NOT NULL AND locked_until IS NOT NULL) "
+            "OR (status <> 'in_flight' AND locked_by IS NULL AND locked_until IS NULL)",
+            name="in_flight_lock_consistent",
+        ),
+        ForeignKeyConstraint(
+            ["org_id", "event_id"],
+            ["events.org_id", "events.id"],
+            name="fk_deliveries_org_id_event_id_events",
+            ondelete="CASCADE",
+        ),
+        ForeignKeyConstraint(
+            ["org_id", "endpoint_id"],
+            ["endpoints.org_id", "endpoints.id"],
+            name="fk_deliveries_org_id_endpoint_id_endpoints",
+            ondelete="CASCADE",
+        ),
         # An event is delivered to an endpoint once; replay re-queues the same row.
         UniqueConstraint("event_id", "endpoint_id", name="uq_deliveries_event_id_endpoint_id"),
         UniqueConstraint("org_id", "id", name="uq_deliveries_org_id_id"),
@@ -423,7 +457,7 @@ class Attempt(Base):
 
     id: Mapped[UuidPk]
     org_id: Mapped[uuid.UUID] = mapped_column(_fk("organizations.id"))
-    delivery_id: Mapped[uuid.UUID] = mapped_column(_fk("deliveries.id"))
+    delivery_id: Mapped[uuid.UUID]
     attempt_number: Mapped[int]
     started_at: Mapped[datetime] = mapped_column(server_default=func.now())
     duration_ms: Mapped[int]
@@ -441,6 +475,12 @@ class Attempt(Base):
         ),
         CheckConstraint("attempt_number >= 1", name="attempt_number_positive"),
         CheckConstraint("duration_ms >= 0", name="duration_non_negative"),
+        ForeignKeyConstraint(
+            ["org_id", "delivery_id"],
+            ["deliveries.org_id", "deliveries.id"],
+            name="fk_attempts_org_id_delivery_id_deliveries",
+            ondelete="CASCADE",
+        ),
         UniqueConstraint(
             "delivery_id",
             "attempt_number",
@@ -539,6 +579,7 @@ class EmailOutbox(Base):
     __table_args__ = (
         CheckConstraint(_one_of("status", EmailOutboxStatus), name="status_valid"),
         CheckConstraint("attempts >= 0", name="attempts_non_negative"),
+        CheckConstraint("to_email = lower(to_email)", name="to_email_lowercase"),
         Index(
             "ix_email_outbox_pending_due",
             "next_attempt_at",

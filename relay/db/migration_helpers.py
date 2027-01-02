@@ -136,3 +136,9 @@ def add_and_validate_constraint(
         f'ALTER TABLE "{table_name}" ADD CONSTRAINT "{constraint_name}" {definition} NOT VALID'
     )
     op.execute(f'ALTER TABLE "{table_name}" VALIDATE CONSTRAINT "{constraint_name}"')
+
+
+def drop_constraint_if_exists(conn: Connection, table_name: str, constraint_name: str) -> None:
+    """Drop a named constraint without Alembic naming-convention double-prefixing."""
+    set_local_lock_timeout(conn)
+    op.execute(f'ALTER TABLE "{table_name}" DROP CONSTRAINT IF EXISTS "{constraint_name}"')
