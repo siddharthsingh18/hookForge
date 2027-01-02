@@ -405,9 +405,9 @@ def build_verification_email(*, to: str, token: str, settings: Settings) -> Emai
     url = f"{base}/verify-email?token={token}"
     return EmailMessage(
         to=to,
-        subject="Verify your Relay email address",
+        subject="Verify your hookForge email address",
         text_body=(
-            "Welcome to Relay.\n\n"
+            "Welcome to hookForge.\n\n"
             f"Verify your email address by visiting:\n{url}\n\n"
             f"This link expires in {settings.email_verification_ttl_hours} hours."
         ),
@@ -420,9 +420,9 @@ def build_password_reset_email(*, to: str, token: str, settings: Settings) -> Em
     url = f"{base}/reset-password?token={token}"
     return EmailMessage(
         to=to,
-        subject="Reset your Relay password",
+        subject="Reset your hookForge password",
         text_body=(
-            "We received a request to reset your Relay password.\n\n"
+            "We received a request to reset your hookForge password.\n\n"
             f"Choose a new password by visiting:\n{url}\n\n"
             f"This link expires in {settings.password_reset_ttl_minutes} minutes. "
             "If you did not request this, you can safely ignore this email."

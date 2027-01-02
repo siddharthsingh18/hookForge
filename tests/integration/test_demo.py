@@ -95,7 +95,7 @@ async def test_the_seed_creates_a_complete_demo(
     assert login.status_code == 200, login.text
     assert login.json()["organizations"][0] == {
         "id": str(summary.organization_id),
-        "name": "Relay Demo",
+        "name": "hookForge Demo",
         "role": "owner",
     }
 

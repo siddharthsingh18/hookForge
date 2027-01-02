@@ -300,7 +300,10 @@ async def send_test_event(
         session,
         org_id=context.org_id,
         event_type=event_service.TEST_EVENT_TYPE,
-        payload={"message": "This is a test event from Relay.", "endpoint_id": str(endpoint.id)},
+        payload={
+            "message": "This is a test event from hookForge.",
+            "endpoint_id": str(endpoint.id),
+        },
         idempotency_key=None,
         only_endpoint_id=endpoint.id,
     )

@@ -83,7 +83,7 @@ def create_app(
 
     enable_docs = settings.docs_are_enabled
     app = FastAPI(
-        title="Relay",
+        title="hookForge",
         summary="Reliable, signed webhook delivery.",
         version=__version__,
         lifespan=lifespan,

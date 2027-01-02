@@ -108,7 +108,7 @@ async def enqueue_invitation_email(
         kind="team.invitation",
         dedup_key=f"invitation:{invitation_id}",
         to_email=to_email,
-        subject=f"You have been invited to {organization_name} on Relay",
+        subject=f"You have been invited to {organization_name} on hookForge",
         text_body=(
             f"You have been invited to join {organization_name} as {role}.\n\n"
             f"Accept your invitation at:\n{url}\n\n"
@@ -180,7 +180,7 @@ async def enqueue_breaker_opened_alert(
         event_key=str(endpoint_id),
         subject=f"Webhook endpoint circuit breaker opened ({endpoint_url[:60]})",
         text_body=(
-            f"Relay opened the circuit breaker for endpoint {endpoint_id} ({endpoint_url}) "
+            f"hookForge opened the circuit breaker for endpoint {endpoint_id} ({endpoint_url}) "
             f"after {consecutive_failures} consecutive failures.\n\n"
             "Deliveries are paused temporarily and will automatically probe recovery."
         ),
@@ -207,7 +207,7 @@ async def enqueue_endpoint_disabled_alert(
         event_key=f"{endpoint_id}:{int(now.timestamp())}",
         subject=f"Webhook endpoint disabled ({endpoint_url[:60]})",
         text_body=(
-            f"Relay automatically disabled endpoint {endpoint_id} ({endpoint_url}).\n"
+            f"hookForge automatically disabled endpoint {endpoint_id} ({endpoint_url}).\n"
             f"Reason: {reason}.\n\n"
             "Fix the destination and re-enable the endpoint from the dashboard or API."
         ),

@@ -118,6 +118,7 @@ async def test_dedicated_collector_reports_queue_gauges_and_ignores_deleted_endp
     assert del_res.status_code == 204
 
     collector_app = create_collector_app(make_settings(collector_cache_seconds=0))
+    assert collector_app.title == "hookForge Queue Collector"
     async with (
         collector_app.router.lifespan_context(collector_app),
         AsyncClient(

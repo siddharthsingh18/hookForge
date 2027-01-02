@@ -298,6 +298,7 @@ async def test_send_test_event_queues_one_delivery_for_that_endpoint_only(
     assert event is not None
     assert str(event.id) == response.json()["event_id"]
     assert event.type == "relay.test"
+    assert event.payload["message"] == "This is a test event from hookForge."
     deliveries = (await session.scalars(select(Delivery))).all()
     assert [str(d.endpoint_id) for d in deliveries] == [target["id"]]
     assert deliveries[0].status == "pending"

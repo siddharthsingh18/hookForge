@@ -1,4 +1,4 @@
-"""Relay: reliable, signed webhook delivery."""
+"""hookForge: reliable, signed webhook delivery."""
 
 from importlib.metadata import version
 

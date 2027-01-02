@@ -68,7 +68,7 @@ def verify_totp(
     return matched_step
 
 
-def provisioning_uri(*, secret_b32: str, account_email: str, issuer: str = "Relay") -> str:
+def provisioning_uri(*, secret_b32: str, account_email: str, issuer: str = "hookForge") -> str:
     label = f"{quote(issuer)}:{quote(account_email)}"
     return (
         f"otpauth://totp/{label}"

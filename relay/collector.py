@@ -67,7 +67,7 @@ def create_collector_app(settings: Settings | None = None) -> FastAPI:
             log.info("collector.stopped")
 
     app = FastAPI(
-        title="Relay Queue Collector",
+        title="hookForge Queue Collector",
         version=__version__,
         lifespan=lifespan,
         docs_url=None,

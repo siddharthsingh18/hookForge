@@ -187,7 +187,7 @@ async def create_invitation(
         session,
         org_id=org_id,
         invitation_id=invitation.id,
-        organization_name=org_name or "Relay",
+        organization_name=org_name or "hookForge",
         to_email=email,
         role=role.value,
         token=token,

@@ -121,6 +121,7 @@ async def test_email_verification_flow_and_optional_enforcement(
         sent = _sent_emails(app).sent
         assert len(sent) == 1
         assert sent[0].tag == "auth.verify_email"
+        assert sent[0].subject == "Verify your hookForge email address"
         token1 = _extract_token(sent[0].text_body)
 
         # Resend invalidates previous token and sends a new one.
@@ -186,6 +187,7 @@ async def test_password_reset_does_not_leak_emails_and_revokes_all_sessions(
 
         reset_emails = [m for m in _sent_emails(app).sent if m.tag == "auth.password_reset"]
         assert len(reset_emails) == 1
+        assert reset_emails[0].subject == "Reset your hookForge password"
         reset_token = _extract_token(reset_emails[0].text_body)
 
         new_pw = "a much stronger new passphrase 2027"
@@ -242,6 +244,8 @@ async def test_mfa_totp_enrollment_login_replay_guard_recovery_and_reencryption(
         secret = setup["secret"]
         parsed_uri = urlparse(setup["otpauth_uri"])
         assert parsed_uri.scheme == "otpauth"
+        assert parsed_uri.path.startswith("/hookForge:")
+        assert parse_qs(parsed_uri.query)["issuer"] == ["hookForge"]
         assert parse_qs(parsed_uri.query)["secret"] == [secret]
 
         # Secret stored encrypted at rest bound to mfa:{user_id}.

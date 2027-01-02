@@ -165,7 +165,7 @@ class Settings(BaseSettings):
 
     # Demo data (python -m relay.seed). The demo account's password is meant to
     # be shared with visitors, so it is not a secret; change it all the same.
-    demo_organization_name: str = Field(default="Relay Demo", min_length=1, max_length=200)
+    demo_organization_name: str = Field(default="hookForge Demo", min_length=1, max_length=200)
     demo_email: str = "demo@example.com"
     demo_password: SecretStr = SecretStr("relay-demo-account")
     # Public demo only: wipe ALL data once a day and seed the demo again.

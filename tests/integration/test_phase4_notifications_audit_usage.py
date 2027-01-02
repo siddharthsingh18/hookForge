@@ -48,6 +48,7 @@ async def test_invitation_email_dispatched_and_alert_flood_deduplicated(
 ) -> None:
     sender = InMemoryEmailSender()
     app = create_app(make_settings(notification_alert_cooldown_seconds=3600), email_sender=sender)
+    assert app.title == "hookForge"
     sessions = async_sessionmaker(engine, expire_on_commit=False)
 
     async with (
@@ -68,6 +69,7 @@ async def test_invitation_email_dispatched_and_alert_flood_deduplicated(
         inv_emails = [m for m in sender.sent if m.tag == "team.invitation"]
         assert len(inv_emails) == 1
         assert inv_emails[0].to == "invitee@example.com"
+        assert inv_emails[0].subject == "You have been invited to Alert Org on hookForge"
         assert token in inv_emails[0].text_body
 
         outbox_row = await session.scalar(
@@ -114,6 +116,7 @@ async def test_invitation_email_dispatched_and_alert_flood_deduplicated(
         breaker_alerts = [m for m in sender.sent if m.tag == "endpoint.breaker_opened"]
         assert len(dead_alerts) == 1
         assert len(breaker_alerts) == 1
+        assert breaker_alerts[0].text_body.startswith("hookForge opened the circuit breaker")
         assert dead_alerts[0].to == "boss@example.com"
 
         # Flaky SMTP sender retries and eventually marks failed or succeeds on retry.
